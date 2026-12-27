@@ -57,60 +57,101 @@ async function chooseBestMp4Variant(variants, durationSec = 30) {
 }
 
 async function fetchFromFxTwitter(cleanPath) {
-  const res = await fetchWithRetry(`https://api.fxtwitter.com${cleanPath}`, { headers: { 'User-Agent': USER_AGENT } }, 2);
+  // One attempt only: the caller (a background task) owns retries, so a slow
+  // response cannot stack retries inside a single short-lived run.
+  const res = await fetchWithRetry(`https://api.fxtwitter.com${cleanPath}`, { headers: { 'User-Agent': USER_AGENT } }, 1);
   if (!res.ok) return null;
   const data = await res.json();
   return data?.tweet || null;
 }
 
-async function fetchFromVxTwitter(cleanPath) {
-  const res = await fetchWithRetry(`https://api.vxtwitter.com${cleanPath}`, { headers: { 'User-Agent': USER_AGENT } }, 2);
-  if (!res.ok) return null;
-  const d = await res.json();
-  if (!d || (!d.media_extended?.length && !d.text)) return null;
-  return {
-    author: { name: d.user_name || 'X', screen_name: d.user_screen_name || '' },
-    text: d.text || '',
-    media: {
-      all: (d.media_extended || []).map(m => ({
-        type: m.type === 'gif' || m.type === 'video' ? 'video' : 'photo',
-        url: m.url,
-        duration: m.duration_millis ? m.duration_millis / 1000 : 30,
-      })),
-    },
-  };
+
+
+/**
+ * Resolve an X post to deliverable slides plus caption.
+ * FxTwitter is the only live source: VxTwitter answers a Cloudflare
+ * challenge and X syndication answers 403 (checked on the platform
+ * 2026-12-26), so the old sequential fallbacks only burned the run's
+ * wall-clock budget. Throws on a transient fetch failure so the
+ * background task can retry; returns { error } for a final answer.
+ */
+export async function fetchXSlides(url) {
+  const pathMatch = url.match(/https?:\/\/(?:www\.|mobile\.|fx|vx)?(?:x\.com|twitter\.com)(\/[^?#\s]+)/i);
+  if (!pathMatch) return { error: 'Invalid X link format' };
+  const cleanPath = pathMatch[1];
+
+  const tweet = await fetchFromFxTwitter(cleanPath);
+  if (!tweet) throw new Error('FxTwitter did not return the post');
+
+  const author = escapeHtml(tweet.author?.name || 'X');
+  const screenName = tweet.author?.screen_name;
+  const handle = screenName
+    ? ` (<a href="https://x.com/${escapeHtml(screenName)}">@${escapeHtml(screenName)}</a>)`
+    : '';
+  const text = tweet.text ? linkifyPlatformMentions(escapeHtml(tweet.text), 'x') : '';
+  const caption = text ? `🐦 <b>${author}${handle}:</b>\n\n${text}` : `🐦 <b>${author}${handle}</b>`;
+
+  const allMedia = tweet.media?.all || [
+    ...(tweet.media?.videos || []).map(v => ({ ...v, type: 'video' })),
+    ...(tweet.media?.photos || []).map(p => ({ ...p, type: 'photo' })),
+  ];
+
+  if (!allMedia.length) {
+    return { error: text ? caption.slice(0, 4000) : '❌ No video or media found in this post.' };
+  }
+
+  const slides = [];
+  for (let i = 0; i < allMedia.length; i++) {
+    const m = allMedia[i];
+    if (m.type === 'video' || m.type === 'gif') {
+      const dur = m.duration || 30;
+      let targetUrl = m.url;
+      const mp4s = (m.variants || []).filter(
+        v => v.url && (!v.content_type || v.content_type === 'video/mp4')
+      );
+      if (mp4s.length > 1) {
+        targetUrl = (await chooseBestMp4Variant(m.variants, dur)) || targetUrl;
+      } else if (mp4s.length === 1) {
+        targetUrl = mp4s[0].url;
+      }
+      if ((!targetUrl || /\.m3u8(?:\?|$)/i.test(targetUrl)) && (m.hlsUrl || targetUrl)) {
+        slides.push({ type: 'video', hlsUrl: m.hlsUrl || targetUrl, filename: `x_video_${i + 1}.mp4` });
+      } else if (targetUrl) {
+        slides.push({ type: 'video', url: targetUrl, filename: `x_video_${i + 1}.mp4` });
+      }
+    } else if (m.url) {
+      const origUrl = upgradeTwitterPhotoUrl(m.url);
+      const ext = /[?&]format=png|\.png(?:\?|$)/i.test(origUrl) ? 'png' : 'jpg';
+      slides.push({ type: 'photo', url: origUrl, filename: `x_photo_${i + 1}.${ext}` });
+    }
+  }
+
+  if (!slides.length) return { error: '❌ No video or media found in this post.' };
+  return { slides, caption };
 }
 
-async function fetchFromSyndication(tweetId) {
-  if (!tweetId) return null;
-  const res = await fetchWithRetry(
-    `https://cdn.syndication.twimg.com/tweet-result?id=${tweetId}&lang=en&token=a`,
-    { headers: { 'User-Agent': USER_AGENT } },
-    2
-  );
-  if (!res.ok) return null;
-  const d = await res.json();
-  if (!d || (!d.mediaDetails?.length && !d.text)) return null;
-  const mediaAll = (d.mediaDetails || []).map(m => {
-    if (m.type === 'video' || m.type === 'animated_gif') {
-      const dur = m.video_info?.duration_millis ? m.video_info.duration_millis / 1000 : 30;
-      const variants = m.video_info?.variants || [];
-      const hls = variants.find(v => v.content_type === 'application/x-mpegURL' || /\.m3u8/i.test(v.url || ''));
-      return {
+/** Turn hlsUrl slides into byte slides right before delivery. */
+export async function materializeXSlides(slides, shouldCancel = null) {
+  const out = [];
+  for (const slide of slides || []) {
+    if (slide.hlsUrl) {
+      const remuxed = await fetchAndRemuxHlsToMp4(slide.hlsUrl, { 'User-Agent': USER_AGENT }, {
+        maxBytes: TG_MAX_UPLOAD_BYTES - 1024 * 1024,
+        shouldCancel,
+      });
+      out.push({
         type: 'video',
-        url: variants.find(v => v.content_type === 'video/mp4')?.url || hls?.url || '',
-        variants,
-        hlsUrl: hls?.url || '',
-        duration: dur,
-      };
+        bytes: remuxed.buffer,
+        width: remuxed.width,
+        height: remuxed.height,
+        duration: remuxed.durationSec,
+        filename: slide.filename,
+      });
+    } else {
+      out.push(slide);
     }
-    return { type: 'photo', url: m.media_url_https || m.url };
-  });
-  return {
-    author: { name: d.user?.name || 'X', screen_name: d.user?.screen_name || '' },
-    text: d.text || '',
-    media: { all: mediaAll },
-  };
+  }
+  return out;
 }
 
 export async function handleX(chatId, url, replyToMsgId = null) {
@@ -129,81 +170,15 @@ export async function handleX(chatId, url, replyToMsgId = null) {
     : null;
 
   try {
-    const pathMatch = url.match(/https?:\/\/(?:www\.|mobile\.|fx|vx)?(?:x\.com|twitter\.com)(\/[^?#\s]+)/i);
-    if (!pathMatch) throw new Error('Invalid X link format');
-    const cleanPath = pathMatch[1];
-    const idMatch = cleanPath.match(/\/status\/(\d+)/);
-    const tweetId = idMatch ? idMatch[1] : null;
-
-    const tweet =
-      (await fetchFromFxTwitter(cleanPath).catch(() => null)) ||
-      (await fetchFromVxTwitter(cleanPath).catch(() => null)) ||
-      (await fetchFromSyndication(tweetId).catch(() => null));
-
-    if (!tweet) {
-      await sendOrEditStatusError(chatId, statusMsg?.message_id, '❌ Post not found or account is private.', replyToMsgId);
+    const { slides, caption, error } = await fetchXSlides(url);
+    if (error) {
+      await sendOrEditStatusError(chatId, statusMsg?.message_id, error, replyToMsgId);
       return;
     }
-
-    const author = escapeHtml(tweet.author?.name || 'X');
-    const screenName = tweet.author?.screen_name;
-    const handle = screenName
-      ? ` (<a href="https://x.com/${escapeHtml(screenName)}">@${escapeHtml(screenName)}</a>)`
-      : '';
-    const text = tweet.text ? linkifyPlatformMentions(escapeHtml(tweet.text), 'x') : '';
-    const caption = text ? `🐦 <b>${author}${handle}:</b>\n\n${text}` : `🐦 <b>${author}${handle}</b>`;
-
-    const allMedia = tweet.media?.all || [
-      ...(tweet.media?.videos || []).map(v => ({ ...v, type: 'video' })),
-      ...(tweet.media?.photos || []).map(p => ({ ...p, type: 'photo' })),
-    ];
-
-    if (!allMedia.length) {
-      if (text) {
-        await sendOrEditStatusError(chatId, statusMsg?.message_id, caption.slice(0, 4000), replyToMsgId);
-        return;
-      }
-      await sendOrEditStatusError(chatId, statusMsg?.message_id, '❌ No video or media found in this post.', replyToMsgId);
-      return;
-    }
-
-    const slides = [];
-    for (let i = 0; i < allMedia.length; i++) {
-      const m = allMedia[i];
-      if (m.type === 'video' || m.type === 'gif') {
-        const dur = m.duration || 30;
-        let targetUrl = m.url;
-        if (Array.isArray(m.variants) && m.variants.length) {
-          targetUrl = (await chooseBestMp4Variant(m.variants, dur)) || targetUrl;
-        }
-        if ((!targetUrl || /\.m3u8(?:\?|$)/i.test(targetUrl)) && (m.hlsUrl || targetUrl)) {
-          const hlsUrl = m.hlsUrl || targetUrl;
-          const remuxed = await fetchAndRemuxHlsToMp4(hlsUrl, { 'User-Agent': USER_AGENT }, {
-            maxBytes: TG_MAX_UPLOAD_BYTES - 1024 * 1024,
-            shouldCancel,
-          });
-          slides.push({
-            type: 'video',
-            bytes: remuxed.buffer,
-            width: remuxed.width,
-            height: remuxed.height,
-            duration: remuxed.durationSec,
-            filename: `x_video_${i + 1}.mp4`,
-          });
-        } else if (targetUrl) {
-          slides.push({ type: 'video', url: targetUrl, filename: `x_video_${i + 1}.mp4` });
-        }
-      } else if (m.url) {
-        const origUrl = upgradeTwitterPhotoUrl(m.url);
-        const ext = /[?&]format=png|\.png(?:\?|$)/i.test(origUrl) ? 'png' : 'jpg';
-        slides.push({ type: 'photo', url: origUrl, filename: `x_photo_${i + 1}.${ext}` });
-      }
-    }
-
     await sendSlidesAndCache(
       chatId,
       url,
-      slides,
+      await materializeXSlides(slides, shouldCancel),
       caption,
       { 'User-Agent': USER_AGENT },
       replyToMsgId,

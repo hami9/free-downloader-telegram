@@ -1,4 +1,4 @@
-import { api } from 'sdk';
+import { api, tasks } from 'sdk';
 import {
   handleYouTubeDownload,
   handleMediaPartCallback,
@@ -12,6 +12,10 @@ import {
   releaseUpdateLock,
   safeDeleteMessage,
   safeEditMessageText,
+  cancelKeyboard,
+  createDownloadTask,
+  shouldSendStatusMessage,
+  tgCall,
 } from '../lib/media.js';
 
 export default async function (query, ctx) {
@@ -132,17 +136,36 @@ export default async function (query, ctx) {
       return await sendCachedEntry(chatId, cached, replyToMsgId);
     }
 
-    const sf = await runWithSingleflight(
-      url,
-      () => handleYouTubeDownload(chatId, url, quality, statusMsgId, replyToMsgId, partIndex),
-      { formatId: cacheKey, lockSuffix: cacheKey }
-    );
-    if (sf.role === 'hit' && sf.cached) {
-      if (statusMsgId) {
-        await safeDeleteMessage(chatId, statusMsgId);
-      }
-      return await sendCachedEntry(chatId, sf.cached, replyToMsgId);
+    // Queue the download: resolving plus downloading plus uploading in
+    // one handler run dies at the platform wall timer. The task
+    // resolves, then delivers one part per stage until complete.
+    const showStatus = shouldSendStatusMessage(chatId);
+    const taskToken = showStatus ? await createDownloadTask(chatId) : null;
+    let queueStatusMsgId = statusMsgId;
+    if (isYtPart || !queueStatusMsgId) {
+      const statusMsg = showStatus
+        ? await tgCall('sendMessage', {
+            chat_id: chatId,
+            text: '⏳ <b>Fetching YouTube media...</b>',
+            parse_mode: 'HTML',
+            reply_markup: cancelKeyboard(taskToken),
+            reply_to_message_id: replyToMsgId,
+            allow_sending_without_reply: true,
+          }).catch(() => null)
+        : null;
+      queueStatusMsgId = statusMsg?.message_id || null;
     }
+    await tasks.enqueue('downloadYouTube', {
+      chatId,
+      videoId,
+      quality,
+      replyToMsgId,
+      statusMsgId: queueStatusMsgId,
+      taskToken,
+      stage: 'resolve',
+      attempt: 0,
+      partIndex,
+    });
   } finally {
     if (activeMsgLock) {
       await releaseUpdateLock(chatId, activeMsgLock);
