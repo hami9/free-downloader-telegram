@@ -1,25 +1,20 @@
-# Secrets & environment files
+# Secrets and local config
 .env
-*.env
+.env.*
+!.env.example
+*.token
+token.txt
 .tgcloud/
-**/.tgcloud/
-cookies.txt
-astier-publisher/config.json
-astier-publisher/history.json
-astier-publisher/last_caption.txt
-tgcloud-project/tgcloud/endpoints/diag.js
 
-# Dependencies & build caches
+# Dependencies and build output
 node_modules/
-**/node_modules/
+dist/
+build/
 __pycache__/
-*.py[cod]
-*$py.class
-venv/
-.venv/
+*.pyc
 
-# Runtime artifacts & OS files
-downloads/
+# Logs and local data
 *.log
+*.db
+*.sqlite
 .DS_Store
-Thumbs.db

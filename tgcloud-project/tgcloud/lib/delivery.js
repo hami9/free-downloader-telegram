@@ -378,6 +378,7 @@ export async function sendLargeRemoteMp4Part({
     skipOverflow: targetIdx > 1,
   });
   if (statusMsgId) await safeDeleteMessage(chatId, statusMsgId);
+  if (sent && typeof sent === 'object') sent.totalParts = parts.length;
   return sent;
 }
 

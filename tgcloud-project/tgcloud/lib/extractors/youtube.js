@@ -1,5 +1,6 @@
 import { api } from 'sdk';
-import { fetchByteRangeSlice, fetchWithTimeout, probeRemoteMedia, readBodyBytes } from '../http.js';
+import { fetch } from 'sdk';
+import { fetchByteRangeSlice, fetchMediaBuffer, fetchWithTimeout, probeRemoteMedia, readBodyBytes } from '../http.js';
 import {
   extractAudioPartsFromRemoteMp4,
   fetchRemoteMp4Metadata,
@@ -280,11 +281,127 @@ export async function inspectYouTubeVideo(urlOrId) {
     rows.push([{ text: aLabel, callback_data: `ytq|audio|${videoId}` }]);
   }
 
+  const cobaltRows = [
+    [
+      { text: '🎬 1080p (FHD)', callback_data: `ytq|1080|${videoId}` },
+      { text: '🎬 720p (HD)', callback_data: `ytq|720|${videoId}` },
+    ],
+    [
+      { text: '📺 480p (SD)', callback_data: `ytq|480|${videoId}` },
+      { text: '📱 360p', callback_data: `ytq|360|${videoId}` },
+    ],
+    [{ text: '🎵 Audio (.mp3)', callback_data: `ytq|audio|${videoId}` }],
+  ];
   return {
     ...meta,
-    hasFormats: rows.length > 0,
-    inlineKeyboard: rows,
+    hasFormats: true,
+    inlineKeyboard: cobaltRows,
   };
+}
+
+
+const RESOLVER_URL = 'https://yt-resolver.hami9dl.workers.dev';
+
+async function resolverToken() {
+  const row = await getCachedEntry('setting:resolver_token', 'config').catch(() => null);
+  return row?.fileId || '';
+}
+
+/**
+ * The Cloudflare resolver worker takes the job and resolves it in the
+ * background with retries; a bot run only submits and polls, so the
+ * roughly 3 s wall timer never kills a slow resolve. Measured
+ * 2026-12-28: direct InnerTube streams 403 past about 5 MB (PO
+ * token), and Cobalt instances answer from 0.3 s to rate limited.
+ */
+export async function submitResolverJob(videoId, quality) {
+  const res = await fetch(`${RESOLVER_URL}/jobs`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-resolver-token': await resolverToken(),
+    },
+    body: JSON.stringify({ videoId, quality: String(quality) }),
+  });
+  const body = await readBodyBytes(res, 100000).catch(() => null);
+  const json = body ? JSON.parse(new TextDecoder().decode(body)) : null;
+  if (!json?.jobId) throw new Error(json?.error || `resolver HTTP ${res.status}`);
+  return json.jobId;
+}
+
+export async function pollResolverJob(jobId) {
+  const res = await fetch(`${RESOLVER_URL}/jobs/${jobId}`, {
+    headers: { 'x-resolver-token': await resolverToken() },
+  });
+  const body = await readBodyBytes(res, 100000).catch(() => null);
+  const json = body ? JSON.parse(new TextDecoder().decode(body)) : null;
+  if (!json?.status) throw new Error(json?.error || `resolver HTTP ${res.status}`);
+  return json;
+}
+
+
+const RESOLVER_BASE = 'https://yt-resolver.hami9dl.workers.dev';
+async function proxyHeaders() {
+  const row = await getCachedEntry('setting:resolver_token', 'config').catch(() => null);
+  return row?.fileId ? { 'x-resolver-token': row.fileId } : {};
+}
+async function proxyStreamUrl(url) {
+  return `${RESOLVER_BASE}/stream?u=${encodeURIComponent(url)}`;
+}
+
+export async function deliverYouTubeResolved({
+  chatId, videoId, quality, resolved, meta = null, statusMsgId = null,
+  replyToMsgId = null, partIndex = 1, shouldCancel = null, cancelMarkup = undefined,
+}) {
+  const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  const info = meta || (resolved.title ? { title: resolved.title, author: resolved.author, lengthSeconds: resolved.lengthSeconds } : null);
+  const caption = info ? buildCaption(info, videoId) : '';
+  if (quality === 'audio') {
+    const buf = await fetchMediaBuffer(await proxyStreamUrl(resolved.audioUrl || resolved.streamUrl), await proxyHeaders(), {
+      maxBytes: TG_MAX_UPLOAD_BYTES, concurrency: 3, shouldCancel,
+    });
+    const sent = await sendBufferAsAudio(chatId, buf, {
+      caption, replyToMsgId,
+      filename: `${videoId}.m4a`, mimeType: 'audio/mp4',
+      duration: info?.lengthSeconds || 0, title: info?.title || 'Audio', performer: info?.author || '',
+      cacheUrl: canonicalUrl, cacheFormatId: 'audio',
+    });
+    if (statusMsgId) await safeDeleteMessage(chatId, statusMsgId);
+    return sent;
+  }
+  const total = (resolved.videoBytes || 0) + (resolved.audioBytes || 0);
+  if (resolved.videoUrl && resolved.audioUrl && total > 0 && total <= TG_MAX_UPLOAD_BYTES) {
+    const [vBuf, aBuf] = await Promise.all([
+      fetchMediaBuffer(await proxyStreamUrl(resolved.videoUrl), await proxyHeaders(), { maxBytes: TG_MAX_UPLOAD_BYTES, concurrency: 3, shouldCancel }),
+      fetchMediaBuffer(await proxyStreamUrl(resolved.audioUrl), await proxyHeaders(), { maxBytes: TG_MAX_UPLOAD_BYTES, concurrency: 3, shouldCancel }),
+    ]);
+    if (shouldCancel && (await shouldCancel())) throw new Error('CANCELLED_BY_USER');
+    const muxed = muxFmp4StreamsToProgressive([
+      { init: vBuf, fragments: new Uint8Array(0) },
+      { init: aBuf, fragments: new Uint8Array(0) },
+    ]);
+    const sent = await sendBufferAsVideo(chatId, muxed.buffer, {
+      caption, replyToMsgId,
+      filename: `yt_${videoId}_${resolved.height || quality}p.mp4`,
+      width: muxed.width || resolved.width || 0,
+      height: muxed.height || resolved.height || 0,
+      duration: info?.lengthSeconds || muxed.durationSec,
+      cacheUrl: canonicalUrl, cacheFormatId: String(quality),
+    });
+    if (statusMsgId) await safeDeleteMessage(chatId, statusMsgId);
+    return sent;
+  }
+  return await sendLargeRemoteMp4Part({
+    chatId, streamUrl: resolved.videoUrl || resolved.streamUrl, headers: {},
+    pageUrl: canonicalUrl, fullCaption: caption, statusMsgId, replyToMsgId, partIndex,
+    filenameBase: `yt_${videoId}_${quality}p`, shouldCancel, cancelMarkup,
+    ytSpec: { quality: String(quality), videoId },
+  });
+}
+
+export async function getYouTubeMeta(videoId) {
+  const bundle = await getYouTubeBundle(videoId).catch(() => null);
+  return bundle?.meta || null;
 }
 
 export async function handleYouTubeDownload(

@@ -1,8 +1,8 @@
+import { tasks } from 'sdk';
 import {
-  handleTikTok,
-  handleX,
+  cancelKeyboard,
+  createDownloadTask,
   handleInstagram,
-  handlePinterest,
   handleYouTubeDownload,
   inspectYouTubeVideo,
   normalizeIgCookie,
@@ -16,12 +16,21 @@ import {
   getCachedEntry,
   invalidateCacheEntry,
   saveCache,
+  shouldSendStatusMessage,
   tgCall,
   escapeHtml,
   formatDuration,
 } from '../lib/media.js';
 
 const BOT_ID = 9028623823;
+const BOT_VERSION = '0.0.24';
+const LAST_UPDATE =
+  '🎬 <b>New Update</b>\n' +
+  '- <b>YouTube:</b> Pick 1080p, 720p, 480p, 360p, or audio.\n' +
+  '- <b>YouTube Shorts:</b> Downloaded directly in high quality.\n' +
+  '- <b>YouTube Music:</b> Send a link and get the song as audio.\n' +
+  '- <b>Long videos:</b> All parts arrive in the chat automatically.\n' +
+  '- Busy downloads wait in line and retry automatically.';
 const FUN_REPLIES = ['ehen', 'hehe', 'fufu', 'meow', 'nuh uh', 'hentai'];
 
 function getMessageSearchableText(msg) {
@@ -94,6 +103,23 @@ export default async function (message, ctx) {
         `📥 <i>Just send the link to download with full caption!</i>`
       ),
       parse_mode: 'HTML',
+    });
+  }
+
+  if (lowerText === '/about' || lowerText.startsWith('/about@')) {
+    return await tgCall('sendMessage', {
+      chat_id: chatId,
+      text: (
+        `📥 <b>Free Downloads Bot</b>\n` +
+        `Send a link from <b>YouTube, Instagram, TikTok, X, or Pinterest</b> and get the media right here.\n\n` +
+        `🔖 <b>Version:</b> v${BOT_VERSION}\n\n` +
+        `🆕 <b>Last update:</b>\n${LAST_UPDATE}\n\n` +
+        `👨‍💻 <b>Creator:</b> @ham1235i\n` +
+        `📢 <b>Channel:</b> @hami294`
+      ),
+      parse_mode: 'HTML',
+      reply_to_message_id: message.message_id,
+      allow_sending_without_reply: true,
     });
   }
 
@@ -191,6 +217,28 @@ export default async function (message, ctx) {
     });
   }
 
+  // Private admin command: /ytcookie <cookie|status|clear>
+  if (!isGroup && /^\/ytcookie(?:@free_downloads_bot)?(?:\s|$)/i.test(text)) {
+    const adminRow = await getCachedEntry('setting:admin_id', 'config').catch(() => null);
+    if (!adminRow?.fileId || String(message.from?.id || chatId) !== String(adminRow.fileId)) {
+      return await tgCall('sendMessage', { chat_id: chatId, text: '⛔ This command is restricted to the bot admin.' });
+    }
+    const arg = text.replace(/^\/ytcookie(?:@free_downloads_bot)?\s*/i, '').trim();
+    if (!arg || /^status$/i.test(arg)) {
+      const current = await getCachedEntry('setting:yt_cookie', 'config').catch(() => null);
+      return await tgCall('sendMessage', { chat_id: chatId, text: current?.fileId ? '✅ YouTube cookie is saved.' : 'ℹ️ No YouTube cookie is set. Send <code>/ytcookie &lt;cookie&gt;</code>.', parse_mode: 'HTML' });
+    }
+    if (/^clear$/i.test(arg)) {
+      await invalidateCacheEntry('setting:yt_cookie', 'config');
+      return await tgCall('sendMessage', { chat_id: chatId, text: '🗑 YouTube cookie removed.' });
+    }
+    if (!/SAPISID=|__Secure-1PSID=/.test(arg)) {
+      return await tgCall('sendMessage', { chat_id: chatId, text: '❌ Cookie must include SAPISID or __Secure-1PSID.' });
+    }
+    await saveCache('setting:yt_cookie', 'config', arg, 'setting', '');
+    return await tgCall('sendMessage', { chat_id: chatId, text: '✅ YouTube cookie saved.' });
+  }
+
   // Handle /fun, /funoff, /funon commands to toggle or disable fun replies in groups/chats
   const funCmdMatch = lowerText.match(/^\/(fun|funoff|funon)(?:@free_downloads_bot)?(?:\s+(on|off))?$/);
   if (funCmdMatch) {
@@ -279,16 +327,86 @@ export default async function (message, ctx) {
 
     const sf = await runWithSingleflight(url, async () => {
       if (platform === 'tiktok') {
-        return await handleTikTok(chatId, url, targetMsgId);
+        // Queue the work, same as X: TikWM alone can run past the run's
+        // wall-clock budget. The task tries the TikTok page first, then
+        // TikWM, then delivers, each in its own stage.
+        const showStatus = shouldSendStatusMessage(chatId);
+        const taskToken = showStatus ? await createDownloadTask(chatId) : null;
+        const statusMsg = showStatus
+          ? await tgCall('sendMessage', {
+              chat_id: chatId,
+              text: '⏳ <b>Fetching TikTok media...</b>',
+              parse_mode: 'HTML',
+              reply_markup: cancelKeyboard(taskToken),
+              reply_to_message_id: targetMsgId,
+              allow_sending_without_reply: true,
+            }).catch(() => null)
+          : null;
+        await tasks.enqueue('downloadTikTok', {
+          chatId,
+          url,
+          replyToMsgId: targetMsgId,
+          statusMsgId: statusMsg?.message_id || null,
+          taskToken,
+          stage: 'fetchWeb',
+          attempt: 0,
+        });
+        return;
       }
       if (platform === 'x') {
-        return await handleX(chatId, url, targetMsgId);
+        // Queue the work: a handler run is too short for a slow FxTwitter
+        // response plus download and upload. The task fetches and delivers
+        // in separate stages and retries with a delay.
+        const showStatus = shouldSendStatusMessage(chatId);
+        const taskToken = showStatus ? await createDownloadTask(chatId) : null;
+        const statusMsg = showStatus
+          ? await tgCall('sendMessage', {
+              chat_id: chatId,
+              text: '⏳ <b>Fetching X media...</b>',
+              parse_mode: 'HTML',
+              reply_markup: cancelKeyboard(taskToken),
+              reply_to_message_id: targetMsgId,
+              allow_sending_without_reply: true,
+            }).catch(() => null)
+          : null;
+        await tasks.enqueue('downloadX', {
+          chatId,
+          url,
+          replyToMsgId: targetMsgId,
+          statusMsgId: statusMsg?.message_id || null,
+          taskToken,
+          stage: 'fetch',
+          attempt: 0,
+        });
+        return;
       }
       if (platform === 'instagram') {
         return await handleInstagram(chatId, url, targetMsgId);
       }
       if (platform === 'pinterest') {
-        return await handlePinterest(chatId, url, targetMsgId);
+        // Queue the work, same as X and TikTok.
+        const showStatus = shouldSendStatusMessage(chatId);
+        const taskToken = showStatus ? await createDownloadTask(chatId) : null;
+        const statusMsg = showStatus
+          ? await tgCall('sendMessage', {
+              chat_id: chatId,
+              text: '⏳ <b>Fetching Pinterest media...</b>',
+              parse_mode: 'HTML',
+              reply_markup: cancelKeyboard(taskToken),
+              reply_to_message_id: targetMsgId,
+              allow_sending_without_reply: true,
+            }).catch(() => null)
+          : null;
+        await tasks.enqueue('downloadPinterest', {
+          chatId,
+          url,
+          replyToMsgId: targetMsgId,
+          statusMsgId: statusMsg?.message_id || null,
+          taskToken,
+          stage: 'fetch',
+          attempt: 0,
+        });
+        return;
       }
     });
     if (sf.role === 'hit' && sf.cached) {
@@ -307,6 +425,40 @@ export default async function (message, ctx) {
         reply_to_message_id: targetMsgId,
         allow_sending_without_reply: true,
       });
+    }
+
+    // YouTube Music links are songs: deliver audio only, no choices.
+    // Shorts are short: deliver directly at 1080p, no choices.
+    const isMusic = /music\.youtube\.com/i.test(matched.url);
+    const isShort = /youtube\.com\/shorts\//i.test(matched.url);
+    if (isMusic || isShort) {
+      const quality = isMusic ? 'audio' : '1080';
+      const showStatus = shouldSendStatusMessage(chatId);
+      const taskToken = showStatus ? await createDownloadTask(chatId) : null;
+      const statusMsg = showStatus
+        ? await tgCall('sendMessage', {
+            chat_id: chatId,
+            text: isMusic
+              ? '🎵 <b>Fetching YouTube Music audio...</b>'
+              : '⏳ <b>Fetching YouTube Short...</b>',
+            parse_mode: 'HTML',
+            reply_markup: cancelKeyboard(taskToken),
+            reply_to_message_id: targetMsgId,
+            allow_sending_without_reply: true,
+          }).catch(() => null)
+        : null;
+      await tasks.enqueue('downloadYouTube', {
+        chatId,
+        videoId,
+        quality,
+        replyToMsgId: targetMsgId,
+        statusMsgId: statusMsg?.message_id || null,
+        taskToken,
+        stage: 'resolve',
+        attempt: 0,
+        partIndex: 1,
+      });
+      return;
     }
 
     const info = await inspectYouTubeVideo(videoId).catch(() => null);

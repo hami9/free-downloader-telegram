@@ -88,6 +88,51 @@ function extractStoryPinOrigUrls(html, pinId) {
   return results;
 }
 
+
+/**
+ * Carousel pins keep every slide in "carousel_data".carousel_slots, each
+ * slot with an images size map. The story-pin path never sees them, which
+ * is why a two-photo pin downloaded as one photo (checked 2026-12-26).
+ */
+function extractCarouselOrigUrls(html) {
+  const idx = html.indexOf('carousel_data');
+  if (idx < 0) return [];
+  // The page embeds this JSON escaped inside a script string, so unescape
+  // a bounded slice before balancing braces.
+  const slice = html
+    .slice(idx, idx + 250000)
+    .replace(/\\"/g, '"')
+    .replace(/\\\//g, '/');
+  const braceStart = slice.indexOf('{');
+  if (braceStart < 0 || braceStart > 40) return [];
+  const block = extractBalancedBraceObject(slice, braceStart);
+  if (!block) return [];
+  let data;
+  try {
+    data = JSON.parse(block);
+  } catch {
+    return [];
+  }
+  const slots = Array.isArray(data?.carousel_slots) ? data.carousel_slots : [];
+  const results = [];
+  const seen = new Set();
+  for (const slot of slots) {
+    const sizes = Object.values(slot?.images || {}).filter(v => v?.url);
+    if (!sizes.length) continue;
+    sizes.sort((a, b) => (b.width || 0) - (a.width || 0));
+    const best = cleanPinUrl(sizes[0].url);
+    const orig = best.replace(
+      /^(https?:\/\/i\.pinimg\.com)\/[^/]+\//i,
+      '$1/originals/'
+    );
+    if (orig && !seen.has(orig)) {
+      seen.add(orig);
+      results.push(orig);
+    }
+  }
+  return results.length > 1 ? results : [];
+}
+
 export async function resolvePinterestPhotoUrls(html, pinId = '', probeFn = probeRemoteMedia) {
   const imgMatch =
     html.match(/<meta[^>]+property="og:image"[^>]+content="([^"]+)"/i) ||
@@ -96,6 +141,9 @@ export async function resolvePinterestPhotoUrls(html, pinId = '', probeFn = prob
     html.match(/<meta[^>]+content="([^"]+)"[^>]+name="twitter:image:src"/i);
   const metaImgUrl = imgMatch?.[1] ? decodeHtmlEntities(imgMatch[1]) : '';
   const metaStem = extractPinImageStem(metaImgUrl);
+
+  const carouselUrls = extractCarouselOrigUrls(html);
+  if (carouselUrls.length > 0) return carouselUrls;
 
   const storyUrls = extractStoryPinOrigUrls(html, pinId);
   if (storyUrls.length > 0) return storyUrls;
@@ -144,6 +192,122 @@ export async function resolvePinterestPhotoUrls(html, pinId = '', probeFn = prob
   return allOrig.length > 0 ? [allOrig[0]] : [];
 }
 
+export async function fetchPinterestSlides(url, shouldCancel = null) {
+  const res = await fetchWithRetry(url, { headers: { 'User-Agent': FB_UA }, timeoutMs: 12000 }, 1);
+  let html = await res.text();
+
+  const pinIdMatch = (res.url || url).match(/\/pin\/(\d+)/) || html.match(/\/pin\/(\d+)/);
+  if (pinIdMatch && (res.url || '').includes('/sent/')) {
+    const cleanRes = await fetchWithRetry(
+      `https://www.pinterest.com/pin/${pinIdMatch[1]}/`,
+      { headers: { 'User-Agent': FB_UA } },
+      1
+    );
+    if (cleanRes.ok) html = await cleanRes.text();
+  }
+
+  const titleMatch =
+    html.match(/<meta[^>]+property="og:title"[^>]+content="([^"]*)"/i) ||
+    html.match(/<meta[^>]+content="([^"]*)"[^>]+property="og:title"/i);
+  const descMatch =
+    html.match(/<meta[^>]+property="og:description"[^>]+content="([^"]*)"/i) ||
+    html.match(/<meta[^>]+content="([^"]*)"[^>]+property="og:description"/i);
+
+  const rawTitle = titleMatch?.[1] && titleMatch[1] !== 'Pinterest' ? decodeHtmlEntities(titleMatch[1]) : '';
+  const rawDesc = descMatch?.[1] ? decodeHtmlEntities(descMatch[1]) : '';
+  const linkedTitle = rawTitle ? linkifyPlatformMentions(escapeHtml(rawTitle), 'pinterest') : '';
+  const linkedDesc = rawDesc ? linkifyPlatformMentions(escapeHtml(rawDesc), 'pinterest') : '';
+
+  let caption = '📌 <b>Pinterest</b>';
+  if (linkedTitle && linkedDesc && linkedDesc !== linkedTitle) {
+    caption = `📌 <b>${linkedTitle}</b>\n\n${linkedDesc}`;
+  } else if (linkedTitle || linkedDesc) {
+    caption = `📌 <b>${linkedTitle || linkedDesc}</b>`;
+  }
+
+  const slides = [];
+  const seenUrls = new Set();
+
+  // 1. Direct MP4 URLs (including 720p, > 48 MB split automatically via delivery.js)
+  const mp4Matches = [...html.matchAll(/https:\/\/v\d*\.pinimg\.com\/videos\/[^"'\s\\]+\.mp4/gi)];
+  const candidateVideos = [];
+  for (const m of mp4Matches) {
+    const cleanVid = cleanPinUrl(m[0]);
+    if (!seenUrls.has(cleanVid)) {
+      seenUrls.add(cleanVid);
+      candidateVideos.push(cleanVid);
+    }
+  }
+  if (candidateVideos.length > 0) {
+    const bestVid = candidateVideos.find(v => v.includes('/720p/')) || candidateVideos[0];
+    slides.push({ type: 'video', url: bestVid, filename: 'pinterest_1.mp4' });
+  }
+
+  // 2. Native HLS (.m3u8): keep the URL; remuxing happens at delivery
+  // time so slides stay JSON-safe for the background task queue.
+  if (slides.length === 0) {
+    const m3u8Matches = [...html.matchAll(/https:\/\/v\d*\.pinimg\.com\/videos\/[^"'\s\\]+\.m3u8/gi)];
+    if (m3u8Matches.length > 0) {
+      slides.push({ type: 'video', hlsUrl: cleanPinUrl(m3u8Matches[0][0]), filename: 'pinterest_1.mp4' });
+    }
+  }
+
+  // 3. Multi-slide / original images scoped to the requested pin (never recommended pins)
+  if (slides.length === 0) {
+    const photoUrls = await resolvePinterestPhotoUrls(html, pinIdMatch?.[1] || '');
+    photoUrls.forEach((photoUrl, idx) => {
+      if (!seenUrls.has(photoUrl)) {
+        seenUrls.add(photoUrl);
+        const ext = getPinExt(photoUrl);
+        slides.push({
+          type: 'photo',
+          url: photoUrl,
+          filename: photoUrls.length > 1 ? `pinterest_${idx + 1}.${ext}` : `pinterest.${ext}`,
+        });
+      }
+    });
+  }
+
+  if (slides.length === 0) {
+    return { error: '❌ No downloadable media found on this Pinterest link.' };
+  }
+  return {
+    slides,
+    caption,
+    headers: { 'User-Agent': USER_AGENT, Referer: 'https://www.pinterest.com/' },
+  };
+
+}
+
+/** Turn hlsUrl slides into byte slides right before delivery. */
+export async function materializePinterestSlides(slides, shouldCancel = null) {
+  const out = [];
+  for (const slide of slides || []) {
+    if (slide.hlsUrl) {
+      try {
+        const remuxed = await fetchAndRemuxHlsToMp4(slide.hlsUrl, { 'User-Agent': USER_AGENT }, {
+          maxBytes: TG_MAX_UPLOAD_BYTES - 1024 * 1024,
+          shouldCancel,
+        });
+        out.push({
+          type: 'video',
+          bytes: remuxed.buffer,
+          width: remuxed.width,
+          height: remuxed.height,
+          duration: remuxed.durationSec,
+          filename: slide.filename,
+        });
+      } catch {
+        const fallbackMp4 = slide.hlsUrl.replace('/hls/', '/720p/').replace(/\.m3u8$/i, '.mp4');
+        out.push({ type: 'video', url: fallbackMp4, filename: slide.filename });
+      }
+    } else {
+      out.push(slide);
+    }
+  }
+  return out;
+}
+
 export async function handlePinterest(chatId, url, replyToMsgId = null) {
   const showStatus = shouldSendStatusMessage(chatId);
   const taskToken = showStatus ? await createDownloadTask(chatId) : null;
@@ -160,113 +324,17 @@ export async function handlePinterest(chatId, url, replyToMsgId = null) {
     : null;
 
   try {
-    const res = await fetchWithRetry(url, { headers: { 'User-Agent': FB_UA }, timeoutMs: 12000 }, 2);
-    let html = await res.text();
-
-    const pinIdMatch = (res.url || url).match(/\/pin\/(\d+)/) || html.match(/\/pin\/(\d+)/);
-    if (pinIdMatch && (res.url || '').includes('/sent/')) {
-      const cleanRes = await fetchWithRetry(
-        `https://www.pinterest.com/pin/${pinIdMatch[1]}/`,
-        { headers: { 'User-Agent': FB_UA } },
-        2
-      );
-      if (cleanRes.ok) html = await cleanRes.text();
-    }
-
-    const titleMatch =
-      html.match(/<meta[^>]+property="og:title"[^>]+content="([^"]*)"/i) ||
-      html.match(/<meta[^>]+content="([^"]*)"[^>]+property="og:title"/i);
-    const descMatch =
-      html.match(/<meta[^>]+property="og:description"[^>]+content="([^"]*)"/i) ||
-      html.match(/<meta[^>]+content="([^"]*)"[^>]+property="og:description"/i);
-
-    const rawTitle = titleMatch?.[1] && titleMatch[1] !== 'Pinterest' ? decodeHtmlEntities(titleMatch[1]) : '';
-    const rawDesc = descMatch?.[1] ? decodeHtmlEntities(descMatch[1]) : '';
-    const linkedTitle = rawTitle ? linkifyPlatformMentions(escapeHtml(rawTitle), 'pinterest') : '';
-    const linkedDesc = rawDesc ? linkifyPlatformMentions(escapeHtml(rawDesc), 'pinterest') : '';
-
-    let caption = '📌 <b>Pinterest</b>';
-    if (linkedTitle && linkedDesc && linkedDesc !== linkedTitle) {
-      caption = `📌 <b>${linkedTitle}</b>\n\n${linkedDesc}`;
-    } else if (linkedTitle || linkedDesc) {
-      caption = `📌 <b>${linkedTitle || linkedDesc}</b>`;
-    }
-
-    const slides = [];
-    const seenUrls = new Set();
-
-    // 1. Direct MP4 URLs (including 720p, > 48 MB split automatically via delivery.js)
-    const mp4Matches = [...html.matchAll(/https:\/\/v\d*\.pinimg\.com\/videos\/[^"'\s\\]+\.mp4/gi)];
-    const candidateVideos = [];
-    for (const m of mp4Matches) {
-      const cleanVid = cleanPinUrl(m[0]);
-      if (!seenUrls.has(cleanVid)) {
-        seenUrls.add(cleanVid);
-        candidateVideos.push(cleanVid);
-      }
-    }
-    if (candidateVideos.length > 0) {
-      const bestVid = candidateVideos.find(v => v.includes('/720p/')) || candidateVideos[0];
-      slides.push({ type: 'video', url: bestVid, filename: 'pinterest_1.mp4' });
-    }
-
-    // 2. Native HLS (.m3u8) remux via pure-JS hls.js (with /720p/*.mp4 fallback)
-    if (slides.length === 0) {
-      const m3u8Matches = [...html.matchAll(/https:\/\/v\d*\.pinimg\.com\/videos\/[^"'\s\\]+\.m3u8/gi)];
-      if (m3u8Matches.length > 0) {
-        const hlsUrl = cleanPinUrl(m3u8Matches[0][0]);
-        try {
-          const remuxed = await fetchAndRemuxHlsToMp4(hlsUrl, { 'User-Agent': USER_AGENT }, {
-            maxBytes: TG_MAX_UPLOAD_BYTES - 1024 * 1024,
-            shouldCancel,
-          });
-          slides.push({
-            type: 'video',
-            bytes: remuxed.buffer,
-            width: remuxed.width,
-            height: remuxed.height,
-            duration: remuxed.durationSec,
-            filename: 'pinterest_1.mp4',
-          });
-        } catch {
-          const fallbackMp4 = hlsUrl.replace('/hls/', '/720p/').replace(/\.m3u8$/i, '.mp4');
-          slides.push({ type: 'video', url: fallbackMp4, filename: 'pinterest_1.mp4' });
-        }
-      }
-    }
-
-    // 3. Multi-slide / original images scoped to the requested pin (never recommended pins)
-    if (slides.length === 0) {
-      const photoUrls = await resolvePinterestPhotoUrls(html, pinIdMatch?.[1] || '');
-      photoUrls.forEach((photoUrl, idx) => {
-        if (!seenUrls.has(photoUrl)) {
-          seenUrls.add(photoUrl);
-          const ext = getPinExt(photoUrl);
-          slides.push({
-            type: 'photo',
-            url: photoUrl,
-            filename: photoUrls.length > 1 ? `pinterest_${idx + 1}.${ext}` : `pinterest.${ext}`,
-          });
-        }
-      });
-    }
-
-    if (slides.length === 0) {
-      await sendOrEditStatusError(
-        chatId,
-        statusMsg?.message_id,
-        '❌ No downloadable media found on this Pinterest link.',
-        replyToMsgId
-      );
+    const { slides, caption, headers, error } = await fetchPinterestSlides(url, shouldCancel);
+    if (error) {
+      await sendOrEditStatusError(chatId, statusMsg?.message_id, error, replyToMsgId);
       return;
     }
-
     await sendSlidesAndCache(
       chatId,
       url,
-      slides,
+      await materializePinterestSlides(slides, shouldCancel),
       caption,
-      { 'User-Agent': USER_AGENT, Referer: 'https://www.pinterest.com/' },
+      headers,
       replyToMsgId,
       statusMsg?.message_id || null,
       shouldCancel

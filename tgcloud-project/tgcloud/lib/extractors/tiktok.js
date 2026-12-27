@@ -18,12 +18,12 @@ import {
 
 let tikwmCooldownUntil = 0;
 
-async function extractFromTikwm(url) {
+export async function fetchTikTokTikwmSlides(url) {
   if (Date.now() < tikwmCooldownUntil) return null;
   const res = await fetchWithRetry(
     `https://www.tikwm.com/api/?url=${encodeURIComponent(url)}&hd=1`,
     { headers: { 'User-Agent': USER_AGENT }, timeoutMs: 10000 },
-    2
+    1
   );
   if (!res.ok) {
     if (res.status === 429 || res.status >= 500) {
@@ -87,7 +87,7 @@ async function extractFromTikwm(url) {
   };
 }
 
-async function extractFromTikTokWeb(url) {
+export async function fetchTikTokWebSlides(url) {
   const res = await fetchWithTimeout(
     url,
     {
@@ -181,16 +181,19 @@ export async function handleTikTok(chatId, url, replyToMsgId = null) {
     : null;
 
   try {
+    // Web first: measured on the platform 2026-12-26, the TikTok page
+    // answered in about 0.5 s while TikWM alone ran past the 3 s wall
+    // timer. TikWM stays as the fallback.
     let extracted = null;
     try {
-      extracted = await extractFromTikwm(url);
-    } catch {
-      tikwmCooldownUntil = Date.now() + 20000;
-    }
+      extracted = await fetchTikTokWebSlides(url);
+    } catch {}
     if (!extracted) {
       try {
-        extracted = await extractFromTikTokWeb(url);
-      } catch {}
+        extracted = await fetchTikTokTikwmSlides(url);
+      } catch {
+        tikwmCooldownUntil = Date.now() + 20000;
+      }
     }
 
     if (!extracted || !extracted.slides?.length) {
