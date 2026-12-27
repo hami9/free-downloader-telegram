@@ -417,6 +417,13 @@ export default async function (message, ctx) {
   }
 
   if (platform === 'youtube') {
+    return await tgCall('sendMessage', {
+      chat_id: chatId,
+      text: '🛠 <b>YouTube downloads have a problem right now and are being fixed.</b>\nPlease try again later.',
+      parse_mode: 'HTML',
+      reply_to_message_id: targetMsgId,
+      allow_sending_without_reply: true,
+    });
     const videoId = matched.id || extractYouTubeId(url);
     if (!videoId) {
       return await tgCall('sendMessage', {
