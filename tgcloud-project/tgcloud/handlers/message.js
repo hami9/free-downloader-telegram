@@ -22,6 +22,7 @@ import {
   escapeHtml,
   formatDuration,
 } from '../lib/media.js';
+import { checkMtprotoWorkerHealth } from '../lib/extractors/youtube.js';
 
 const BOT_ID = 9028623823;
 const BOT_VERSION = '0.0.24';
@@ -302,6 +303,69 @@ export default async function (message, ctx) {
     return await tgCall('sendMessage', {
       chat_id: chatId,
       text: `✅ YouTube resolver URL set to <code>${escapeHtml(cleaned)}</code>.`,
+      parse_mode: 'HTML',
+    });
+  }
+
+  // Private admin command: /ytworker <url|token <val>|off|status|clear> (Railway MTProto 2 GB single-file worker)
+  if (!isGroup && /^\/ytworker(?:@free_downloads_bot)?(?:\s|$)/i.test(text)) {
+    const adminRow = await getCachedEntry('setting:admin_id', 'config').catch(() => null);
+    const callerId = String(message.from?.id || chatId);
+    if (callerId !== '5894069228' && (!adminRow?.fileId || callerId !== String(adminRow.fileId))) {
+      return await tgCall('sendMessage', { chat_id: chatId, text: '⛔ This command is restricted to the bot admin.' });
+    }
+    const arg = text.replace(/^\/ytworker(?:@free_downloads_bot)?\s*/i, '').trim();
+    if (!arg || /^status$/i.test(arg)) {
+      const [uRow, tRow] = await Promise.all([
+        getCachedEntry('setting:yt_worker_url', 'config').catch(() => null),
+        getCachedEntry('setting:yt_worker_token', 'config').catch(() => null),
+      ]);
+      const rawUrl = (uRow?.fileId || '').trim();
+      const urlLabel = !rawUrl || rawUrl === 'off' ? 'disabled' : escapeHtml(rawUrl);
+      const tokLabel = tRow?.fileId ? 'set' : 'not set';
+      let healthLine = '';
+      if (rawUrl && rawUrl !== 'off') {
+        const h = await checkMtprotoWorkerHealth(rawUrl);
+        healthLine = h.ok
+          ? h.configured
+            ? `\n• Health: ✅ <b>Online & ready</b> (active jobs: ${h.activeJobs})`
+            : '\n• Health: ⚠️ <b>Online, waiting for API_ID / API_HASH / BOT_TOKEN on Railway</b>'
+          : `\n• Health: ❌ <b>${escapeHtml(h.reason)}</b>`;
+      }
+      return await tgCall('sendMessage', {
+        chat_id: chatId,
+        text: `ℹ️ <b>YouTube MTProto Worker (2 GB Single-File)</b>\n• URL: <code>${urlLabel}</code>\n• Token: <b>${tokLabel}</b>${healthLine}\n\nUsage:\n• <code>/ytworker https://your-app.up.railway.app</code>\n• <code>/ytworker token &lt;secret&gt;</code>\n• <code>/ytworker off</code>\n• <code>/ytworker clear</code>`,
+        parse_mode: 'HTML',
+      });
+    }
+    if (/^(?:clear|off)$/i.test(arg)) {
+      await invalidateCacheEntry('setting:yt_worker_url', 'config');
+      return await tgCall('sendMessage', { chat_id: chatId, text: '🗑 YouTube MTProto worker disabled.' });
+    }
+    if (/^token\s+/i.test(arg)) {
+      const tok = arg.replace(/^token\s+/i, '').trim();
+      if (!tok || /^clear$/i.test(tok)) {
+        await invalidateCacheEntry('setting:yt_worker_token', 'config');
+        return await tgCall('sendMessage', { chat_id: chatId, text: '🗑 YouTube MTProto worker token cleared.' });
+      }
+      await saveCache('setting:yt_worker_token', 'config', tok, 'setting', '');
+      await safeDeleteMessage(chatId, message.message_id);
+      return await tgCall('sendMessage', { chat_id: chatId, text: '✅ YouTube MTProto worker token saved (your message was deleted for safety).' });
+    }
+    if (!/^https?:\/\/[^\s]+$/i.test(arg)) {
+      return await tgCall('sendMessage', { chat_id: chatId, text: '❌ Invalid URL. Pass a valid https:// URL, `off`, `clear`, or `token <value>`.' });
+    }
+    const cleaned = arg.replace(/\/+$/, '');
+    await saveCache('setting:yt_worker_url', 'config', cleaned, 'setting', '');
+    const h = await checkMtprotoWorkerHealth(cleaned);
+    const statusNote = h.ok
+      ? h.configured
+        ? '\n✅ Health check passed — MTProto worker is ready for up to 2 GB single-file uploads!'
+        : '\n⚠️ Worker is reachable, but set <code>API_ID</code>, <code>API_HASH</code>, and <code>BOT_TOKEN</code> in Railway Variables.'
+      : `\n⚠️ Saved, but health check returned: <code>${escapeHtml(h.reason)}</code> (if Railway is still deploying, run <code>/ytworker status</code> in a minute).`;
+    return await tgCall('sendMessage', {
+      chat_id: chatId,
+      text: `✅ YouTube MTProto worker URL set to <code>${escapeHtml(cleaned)}</code>.${statusNote}`,
       parse_mode: 'HTML',
     });
   }
