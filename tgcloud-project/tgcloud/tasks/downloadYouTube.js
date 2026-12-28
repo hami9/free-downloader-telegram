@@ -8,6 +8,7 @@ import {
   getYouTubeMeta,
   handleYouTubeDownload,
   pollResolverJob,
+  resolveDirectYouTube,
   submitResolverJob,
 } from '../lib/extractors/youtube.js';
 import {
@@ -179,6 +180,23 @@ export async function runDownloadYouTube(input, enqueue = null) {
         }
       }
 
+      const directResolved = !directTried
+        ? await resolveDirectYouTube(videoId, quality, false).catch(() => null)
+        : null;
+      if (directResolved) {
+        const nextMeta = mergeMeta(meta, directResolved);
+        await enqueueNext({
+          ...input,
+          stage: 'deliver',
+          attempt: 0,
+          pollAttempt: 0,
+          directTried: true,
+          resolved: directResolved,
+          meta: nextMeta,
+        });
+        return { queued: 'deliver', mode: 'direct' };
+      }
+
       const resolvedMeta = meta || (await getYouTubeMeta(videoId).catch(() => null));
       const jobRes = await submitResolverJob(videoId, quality);
 
@@ -321,18 +339,48 @@ export async function runDownloadYouTube(input, enqueue = null) {
     const shouldCancel = taskToken
       ? () => isTaskCancelled(chatId, taskToken)
       : null;
-    const sent = await deliverYouTubeResolved({
-      chatId,
-      videoId,
-      quality,
-      resolved,
-      meta,
-      statusMsgId,
-      replyToMsgId,
-      partIndex,
-      shouldCancel,
-      cancelMarkup: cancelKeyboard(taskToken),
-    });
+    let activeResolved = resolved;
+    let sent;
+    try {
+      sent = await deliverYouTubeResolved({
+        chatId,
+        videoId,
+        quality,
+        resolved: activeResolved,
+        meta,
+        statusMsgId,
+        replyToMsgId,
+        partIndex,
+        shouldCancel,
+        cancelMarkup: cancelKeyboard(taskToken),
+      });
+    } catch (deliverErr) {
+      if (
+        activeResolved?.localDirect &&
+        /HTTP 403|HTTP 410|HTTP 404/i.test(String(deliverErr?.message || ''))
+      ) {
+        const fresh = await resolveDirectYouTube(videoId, quality, true).catch(() => null);
+        if (fresh) {
+          activeResolved = fresh;
+          sent = await deliverYouTubeResolved({
+            chatId,
+            videoId,
+            quality,
+            resolved: activeResolved,
+            meta: mergeMeta(meta, fresh),
+            statusMsgId,
+            replyToMsgId,
+            partIndex,
+            shouldCancel,
+            cancelMarkup: cancelKeyboard(taskToken),
+          });
+        } else {
+          throw deliverErr;
+        }
+      } else {
+        throw deliverErr;
+      }
+    }
     const totalParts = Number(sent?.totalParts || 1);
     if (partIndex < totalParts) {
       const statusMsg = await tgCall('sendMessage', {
@@ -348,6 +396,7 @@ export async function runDownloadYouTube(input, enqueue = null) {
         ...input,
         stage: 'deliver',
         attempt: 0,
+        resolved: activeResolved,
         partIndex: partIndex + 1,
         statusMsgId: statusMsg?.message_id || null,
       });

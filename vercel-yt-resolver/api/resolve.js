@@ -119,38 +119,30 @@ function normalizeYouTubeCookie(raw) {
   while ((s.startsWith('<') && s.endsWith('>')) || (s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
     s = s.slice(1, -1).trim();
   }
-  return s.replace(/^cookie\s*:\s*/i, '').replace(/[\r\n]+/g, '; ').trim();
+  return s
+    .replace(/^cookie\s*:\s*/i, '')
+    .replace(/[\r\n]+/g, '; ')
+    .replace(/(^|;\s*)(?<!__)Secure-/g, '$1__Secure-')
+    .trim();
 }
 
-function buildYouTubeAuthHeaders(cookieStr) {
-  const cleaned = normalizeYouTubeCookie(cookieStr);
-  if (!cleaned) return null;
-  const cookies = parseCookieMap(cleaned);
-  const sapisid = cookies.get('SAPISID') || cookies.get('__Secure-3PAPISID') || '';
-  const psid1 = cookies.get('__Secure-1PAPISID') || '';
-  const psid3 = cookies.get('__Secure-3PAPISID') || '';
-  const ts = Math.floor(Date.now() / 1000);
-  const tokens = [];
-  if (sapisid) tokens.push(`SAPISIDHASH ${ts}_${sha1Hex(`${ts} ${sapisid} ${YT_ORIGIN}`)}`);
-  if (psid1) tokens.push(`SAPISID1PHASH ${ts}_${sha1Hex(`${ts} ${psid1} ${YT_ORIGIN}`)}`);
-  if (psid3) tokens.push(`SAPISID3PHASH ${ts}_${sha1Hex(`${ts} ${psid3} ${YT_ORIGIN}`)}`);
-  return {
-    Cookie: cleaned,
-    Origin: YT_ORIGIN,
-    Referer: `${YT_ORIGIN}/`,
-    'X-Origin': YT_ORIGIN,
-    ...(tokens.length ? { Authorization: tokens.join(' ') } : {}),
-  };
-}
-
-async function probeUrlPlayable(url, ua) {
+async function probeUrlPlayable(url, ua, contentLength = 0) {
   if (!url) return false;
   try {
-    const res = await fetch(url, {
+    const r0 = await fetch(url, {
       headers: { 'User-Agent': ua, Range: 'bytes=0-63' },
       signal: AbortSignal.timeout(4000),
     });
-    return res.ok || res.status === 206;
+    if (!r0.ok && r0.status !== 206) return false;
+    // Also verify past the 5 MB PO-token threshold for larger files so we don't hand out 403 streams!
+    if (Number(contentLength || 0) > 6_500_000) {
+      const rHi = await fetch(url, {
+        headers: { 'User-Agent': ua, Range: 'bytes=6200000-6200063' },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!rHi.ok && rHi.status !== 206) return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -199,15 +191,16 @@ const CLIENTS = [
   },
 ];
 
-async function tryClient(c, videoId, quality, { visitorData, poToken, authHeaders }) {
+async function tryClient(c, videoId, quality, { visitorData, poToken, cookieStr }) {
+  const useCookie = Boolean(cookieStr) && c.supportsAuth;
+  // Mobile InnerTube clients reject Authorization: SAPISIDHASH AND Origin+Cookie CSRF with HTTP 400; send Cookie header only!
   const headers = {
     'Content-Type': 'application/json',
     'User-Agent': c.ua,
     'X-YouTube-Client-Name': c.id,
     'X-YouTube-Client-Version': c.version,
-    Origin: YT_ORIGIN,
-    ...(visitorData && !authHeaders ? { 'X-Goog-Visitor-Id': visitorData } : {}),
-    ...(authHeaders && c.supportsAuth ? authHeaders : {}),
+    ...(visitorData && !useCookie ? { 'X-Goog-Visitor-Id': visitorData } : {}),
+    ...(useCookie ? { Cookie: cookieStr } : {}),
   };
 
   const body = {
@@ -218,12 +211,9 @@ async function tryClient(c, videoId, quality, { visitorData, poToken, authHeader
         clientVersion: c.version,
         hl: 'en',
         gl: 'US',
-        ...(visitorData && !authHeaders ? { visitorData } : {}),
+        ...(visitorData && !useCookie ? { visitorData } : {}),
         ...c.extra,
       },
-    },
-    playbackContext: {
-      contentPlaybackContext: { html5Preference: 'HTML5_PREF_WANTS' },
     },
     ...(poToken ? { serviceIntegrityDimensions: { poToken } } : {}),
     contentCheckOk: true,
@@ -250,8 +240,9 @@ async function tryClient(c, videoId, quality, { visitorData, poToken, authHeader
   const wanted = quality === 'audio' ? 0 : Number(quality) || 720;
   const videos = adaptive
     .filter(f => (f.mimeType || '').startsWith('video/mp4') && /avc1/i.test(f.mimeType || '') && f.height)
-    .sort((a, b) => b.height - a.height);
-  const video = videos.find(f => f.height <= wanted) || videos[videos.length - 1] || null;
+    .map(f => ({ ...f, shortEdge: f.width && f.height ? Math.min(f.width, f.height) : f.height }))
+    .sort((a, b) => b.shortEdge - a.shortEdge);
+  const video = videos.find(f => f.shortEdge <= wanted) || videos[videos.length - 1] || null;
   const audios = adaptive
     .filter(f => (f.mimeType || '').startsWith('audio/mp4'))
     .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
@@ -267,7 +258,7 @@ async function tryClient(c, videoId, quality, { visitorData, poToken, authHeader
   };
 
   if (quality === 'audio') {
-    if (audio && (await probeUrlPlayable(audio.url, c.ua))) {
+    if (audio && (await probeUrlPlayable(audio.url, c.ua, audio.contentLength))) {
       return {
         ...baseMeta,
         streamUrl: audio.url,
@@ -286,7 +277,7 @@ async function tryClient(c, videoId, quality, { visitorData, poToken, authHeader
         instance: c.name,
       };
     }
-    if (f18 && (await probeUrlPlayable(f18.url, c.ua))) {
+    if (f18 && (await probeUrlPlayable(f18.url, c.ua, f18.contentLength))) {
       return {
         ...baseMeta,
         streamUrl: f18.url,
@@ -313,10 +304,10 @@ async function tryClient(c, videoId, quality, { visitorData, poToken, authHeader
   const adaptiveFits = video && audio && (vBytes + aBytes === 0 || vBytes + aBytes <= TG_MAX_UPLOAD_BYTES);
   const canSidxSplit = Boolean(video && audio && vIdxEnd > 0 && aIdxEnd > 0);
 
-  if (quality !== '360' && (adaptiveFits || canSidxSplit)) {
+  if (adaptiveFits || canSidxSplit) {
     const [vOk, aOk] = await Promise.all([
-      probeUrlPlayable(video.url, c.ua),
-      probeUrlPlayable(audio.url, c.ua),
+      probeUrlPlayable(video.url, c.ua, vBytes),
+      probeUrlPlayable(audio.url, c.ua, aBytes),
     ]);
     if (vOk && aOk) {
       return {
@@ -334,14 +325,14 @@ async function tryClient(c, videoId, quality, { visitorData, poToken, authHeader
         fallbackBytes: Number(f18?.contentLength || 0),
         width: video.width || 0,
         height: video.height || 0,
-        filename: `${videoId}_${video.height || quality}p.mp4`,
+        filename: `${videoId}_${video.shortEdge || quality}p.mp4`,
         mimeType: 'video/mp4',
         instance: c.name,
       };
     }
   }
 
-  if (f18 && (await probeUrlPlayable(f18.url, c.ua))) {
+  if (f18 && (await probeUrlPlayable(f18.url, c.ua, f18.contentLength))) {
     return {
       ...baseMeta,
       streamUrl: f18.url,
@@ -360,25 +351,19 @@ async function tryClient(c, videoId, quality, { visitorData, poToken, authHeader
   throw new Error(`${c.name} stream 403 or missing tracks`);
 }
 
-async function resolveYouTube(videoId, quality, cookieStr = '') {
+async function resolveYouTube(videoId, quality, rawCookie = '') {
   const t0 = Date.now();
-  const authHeaders = buildYouTubeAuthHeaders(cookieStr);
+  const cookieStr = normalizeYouTubeCookie(rawCookie);
   const errors = [];
 
-  const [visitorData, poToken] = await Promise.all([
-    fetchVisitorData().catch(() => ''),
-    getWebPoMinter()
-      .then(m => m.mintAsWebsafeString(videoId))
-      .catch(() => ''),
-  ]);
-
-  // Pass 1: Authenticated (if cookie provided) or unauthenticated without WebPO (avoids iOS/Android 403 mismatch)
+  // Pass 1: Fast Cookie-only mobile clients (IOS_PRODUCER passes >20MB ranges without PO 403!)
+  const visitorData = cookieStr ? '' : await fetchVisitorData().catch(() => '');
   for (const c of CLIENTS) {
     try {
       const res = await tryClient(c, videoId, quality, {
         visitorData,
         poToken: null,
-        authHeaders,
+        cookieStr,
       });
       return { ...res, ms: Date.now() - t0, totalMs: Date.now() - t0 };
     } catch (e) {
@@ -387,13 +372,17 @@ async function resolveYouTube(videoId, quality, cookieStr = '') {
   }
 
   // Pass 2: Retry with visitorData + BotGuard PO token if Pass 1 failed
+  const poToken = await getWebPoMinter()
+    .then(m => m.mintAsWebsafeString(videoId))
+    .catch(() => '');
   if (poToken) {
+    const vd2 = visitorData || (await fetchVisitorData().catch(() => ''));
     for (const c of CLIENTS.slice(0, 3)) {
       try {
         const res = await tryClient(c, videoId, quality, {
-          visitorData,
+          visitorData: vd2,
           poToken,
-          authHeaders,
+          cookieStr,
         });
         return { ...res, instance: `${res.instance}+PO`, ms: Date.now() - t0, totalMs: Date.now() - t0 };
       } catch (e) {

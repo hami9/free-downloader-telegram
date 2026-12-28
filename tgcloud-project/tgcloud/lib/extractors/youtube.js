@@ -49,13 +49,29 @@ import {
 const DEFAULT_RESOLVER_BASE = 'https://yt-resolver-bay.vercel.app';
 const YT_ORIGIN = 'https://www.youtube.com';
 
+const YT_IOS_PROD_UA = 'com.google.ios.ytproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
 const YT_VR_UA =
   'com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
 const YT_IOS_UA = 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
 const YT_AND_UA = 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip';
 
 const YT_CLIENT_CONFIGS = {
+  IOS_PRODUCER: {
+    id: '92',
+    ua: YT_IOS_PROD_UA,
+    client: {
+      clientName: 'IOS_PRODUCER',
+      clientVersion: '0.147.945',
+      deviceMake: 'Apple',
+      deviceModel: 'iPhone16,2',
+      osName: 'iPhone',
+      osVersion: '18.3.2.22D82',
+      hl: 'en',
+      gl: 'US',
+    },
+  },
   ANDROID_VR: {
+    id: '28',
     ua: YT_VR_UA,
     client: {
       clientName: 'ANDROID_VR',
@@ -70,6 +86,7 @@ const YT_CLIENT_CONFIGS = {
     },
   },
   ANDROID: {
+    id: '3',
     ua: YT_AND_UA,
     client: {
       clientName: 'ANDROID',
@@ -82,6 +99,7 @@ const YT_CLIENT_CONFIGS = {
     },
   },
   IOS: {
+    id: '5',
     ua: YT_IOS_UA,
     client: {
       clientName: 'IOS',
@@ -184,6 +202,8 @@ export function normalizeYouTubeCookie(raw) {
     s = s.slice(1, -1).trim();
   }
   s = s.replace(/^cookie\s*:\s*/i, '').replace(/[\r\n]+/g, '; ').trim();
+  // Telegram italic markdown strips leading __ from __Secure-... cookie names; restore them cleanly.
+  s = s.replace(/(^|;\s*)(?<!__)Secure-/g, '$1__Secure-');
   return s;
 }
 
@@ -260,7 +280,7 @@ function safeParseJsonBytes(bytes) {
   }
 }
 
-async function fetchInnertubePlayer(videoId, cfg, authHeaders = null, timeoutMs = 8000) {
+async function fetchInnertubePlayer(videoId, cfg, extraHeaders = null, timeoutMs = 8000) {
   try {
     const res = await fetchWithTimeout(
       'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
@@ -269,7 +289,9 @@ async function fetchInnertubePlayer(videoId, cfg, authHeaders = null, timeoutMs 
         headers: {
           'Content-Type': 'application/json',
           'User-Agent': cfg.ua,
-          ...(authHeaders || {}),
+          ...(cfg.id ? { 'X-YouTube-Client-Name': cfg.id } : {}),
+          ...(cfg.client?.clientVersion ? { 'X-YouTube-Client-Version': cfg.client.clientVersion } : {}),
+          ...(extraHeaders || {}),
         },
         body: JSON.stringify({
           videoId,
@@ -312,22 +334,25 @@ async function fetchOembedMeta(videoId, timeoutMs = 2000) {
 
 async function fetchInnerTubeClients(videoId, timeoutMs = 8000) {
   const cookieStr = await getSavedYouTubeCookie();
-  const authHeaders = cookieStr ? buildYouTubeAuthHeaders(cookieStr) : null;
+  // Mobile InnerTube clients (IOS_PRODUCER, ANDROID, IOS) reject SAPISIDHASH (HTTP 400)
+  // and authenticate cleanly with the repaired Cookie header alone!
+  const cookieHdr = cookieStr ? { Cookie: cookieStr } : null;
 
-  const [vrData, andData, iosData] = await Promise.all([
+  const [prodData, vrData, andData] = await Promise.all([
+    fetchInnertubePlayer(videoId, YT_CLIENT_CONFIGS.IOS_PRODUCER, cookieHdr, timeoutMs),
     fetchInnertubePlayer(videoId, YT_CLIENT_CONFIGS.ANDROID_VR, null, timeoutMs),
-    fetchInnertubePlayer(videoId, YT_CLIENT_CONFIGS.ANDROID, authHeaders, timeoutMs),
-    fetchInnertubePlayer(videoId, YT_CLIENT_CONFIGS.IOS, authHeaders, timeoutMs),
+    fetchInnertubePlayer(videoId, YT_CLIENT_CONFIGS.ANDROID, cookieHdr, timeoutMs),
   ]);
 
-  return { vrData, andData, iosData, hasAuthCookie: Boolean(authHeaders) };
+  return { prodData, vrData, andData, hasAuthCookie: Boolean(cookieHdr) };
 }
 
-function collectAdaptivePool(vrData, iosData, andData) {
+function collectAdaptivePool(prodData, vrData, andData) {
+  // Prefer IOS_PRODUCER first (passes >20 MB ranges without 5 MB PO token 403!)
   const sources = [
-    { data: vrData, ua: YT_VR_UA },
-    { data: iosData, ua: YT_IOS_UA },
-    { data: andData, ua: YT_AND_UA },
+    { data: prodData, ua: YT_IOS_PROD_UA, priority: 0 },
+    { data: vrData, ua: YT_VR_UA, priority: 1 },
+    { data: andData, ua: YT_AND_UA, priority: 2 },
   ];
   const videos = [];
   const audios = [];
@@ -340,17 +365,23 @@ function collectAdaptivePool(vrData, iosData, andData) {
       if (bytes <= 0) continue;
       const mime = f.mimeType || '';
       if (/avc1/i.test(mime)) {
+        const w = Number(f.width || 0);
+        const h = Number(f.height || 0);
+        const shortEdge = w > 0 && h > 0 ? Math.min(w, h) : h;
         videos.push({
           ...f,
           bytes,
-          h: Number(f.height || 0),
+          h,
+          shortEdge,
           ua: src.ua,
+          priority: src.priority,
         });
       } else if (/mp4a/i.test(mime)) {
         audios.push({
           ...f,
           bytes,
           ua: src.ua,
+          priority: src.priority,
         });
       }
     }
@@ -361,23 +392,32 @@ function collectAdaptivePool(vrData, iosData, andData) {
 
 function selectAdaptivePairFromPool(pool, targetHeight) {
   const { videos, audios } = pool;
+  // Prefer primary client (IOS_PRODUCER) when it has tracks, then closest resolution (shortEdge handles vertical Shorts!)
   const sortedVideos = [...videos].sort(
-    (a, b) => Math.abs(a.h - targetHeight) - Math.abs(b.h - targetHeight) || b.h - a.h || a.bytes - b.bytes
+    (a, b) =>
+      a.priority - b.priority ||
+      Math.abs(a.shortEdge - targetHeight) - Math.abs(b.shortEdge - targetHeight) ||
+      b.shortEdge - a.shortEdge ||
+      a.bytes - b.bytes
   );
-  const exactOrClosest = sortedVideos.find(v => v.h <= targetHeight) || sortedVideos[0] || null;
+  const exactOrClosest = sortedVideos.find(v => v.shortEdge <= targetHeight) || sortedVideos[0] || null;
+  const preferredPriority = exactOrClosest ? exactOrClosest.priority : 0;
 
   const sortedAudios = [...audios].sort(
-    (a, b) => Number(b.averageBitrate || b.bitrate || 0) - Number(a.averageBitrate || a.bitrate || 0)
+    (a, b) =>
+      (a.priority === preferredPriority ? 0 : 1) - (b.priority === preferredPriority ? 0 : 1) ||
+      a.priority - b.priority ||
+      Number(b.averageBitrate || b.bitrate || 0) - Number(a.averageBitrate || a.bitrate || 0)
   );
-  const bestAudio = sortedAudios.find(a => a.bytes <= TG_MAX_UPLOAD_BYTES) || sortedAudios[0] || null;
+  const bestAudio = sortedAudios[0] || null;
   return { video: exactOrClosest, audio: bestAudio };
 }
 
-function pickProgressiveItag18(vrData, andData, iosData) {
+function pickProgressiveItag18(vrData, andData, prodData) {
   const sources = [
     { data: vrData, ua: YT_VR_UA },
     { data: andData, ua: YT_AND_UA },
-    { data: iosData, ua: YT_IOS_UA },
+    { data: prodData, ua: YT_IOS_PROD_UA },
   ];
   for (const src of sources) {
     const fmts = src.data?.streamingData?.formats || [];
@@ -387,13 +427,13 @@ function pickProgressiveItag18(vrData, andData, iosData) {
   return null;
 }
 
-function extractVideoMeta(vrData, iosData, andData, videoId, fallbackMeta = null) {
+function extractVideoMeta(prodData, vrData, andData, videoId, fallbackMeta = null) {
   const det =
+    prodData?.videoDetails ||
     vrData?.videoDetails ||
     andData?.videoDetails ||
-    iosData?.videoDetails ||
     {};
-  const playCandidates = [vrData?.playabilityStatus, andData?.playabilityStatus, iosData?.playabilityStatus].filter(
+  const playCandidates = [prodData?.playabilityStatus, vrData?.playabilityStatus, andData?.playabilityStatus].filter(
     Boolean
   );
   const okPlay = playCandidates.find(p => p.status === 'OK');
@@ -414,20 +454,21 @@ function trimStreamFmt(f) {
   if (!f?.url) return null;
   return {
     url: f.url,
-    ua: f.ua || YT_VR_UA,
+    ua: f.ua || YT_IOS_PROD_UA,
     contentLength: String(f.contentLength || ''),
     bytes: Number(f.contentLength || f.bytes || 0),
     h: Number(f.height || f.h || 0),
+    shortEdge: Number(f.shortEdge || f.height || f.h || 0),
     width: Number(f.width || 0),
     ...(f.initRange ? { initRange: { end: f.initRange.end } } : {}),
     ...(f.indexRange ? { indexRange: { end: f.indexRange.end } } : {}),
   };
 }
 
-function packYouTubeBundle(vrData, iosData, andData, videoId, fallbackMeta = null) {
-  const meta = extractVideoMeta(vrData, iosData, andData, videoId, fallbackMeta);
-  const f18 = trimStreamFmt(pickProgressiveItag18(vrData, andData, iosData));
-  const pool = collectAdaptivePool(vrData, iosData, andData);
+function packYouTubeBundle(prodData, vrData, andData, videoId, fallbackMeta = null) {
+  const meta = extractVideoMeta(prodData, vrData, andData, videoId, fallbackMeta);
+  const f18 = trimStreamFmt(pickProgressiveItag18(vrData, andData, prodData));
+  const pool = collectAdaptivePool(prodData, vrData, andData);
   const pairs = {};
   for (const h of ['1080', '720', '480', '360']) {
     const p = selectAdaptivePairFromPool(pool, Number(h));
@@ -438,7 +479,7 @@ function packYouTubeBundle(vrData, iosData, andData, videoId, fallbackMeta = nul
 }
 
 async function getYouTubeBundle(videoId, forceFresh = false) {
-  const key = `ytinfo:${videoId}`;
+  const key = `ytinfo:v2:${videoId}`;
   if (!forceFresh) {
     const cachedRow = await getCachedEntry(key, 'ref', YTINFO_TTL_SEC);
     if (cachedRow?.fileId) {
@@ -448,10 +489,10 @@ async function getYouTubeBundle(videoId, forceFresh = false) {
       } catch {}
     }
   }
-  const { vrData, andData, iosData } = await fetchInnerTubeClients(videoId);
-  const needsOembed = !(vrData?.videoDetails?.title || andData?.videoDetails?.title || iosData?.videoDetails?.title);
+  const { prodData, vrData, andData } = await fetchInnerTubeClients(videoId);
+  const needsOembed = !(prodData?.videoDetails?.title || vrData?.videoDetails?.title || andData?.videoDetails?.title);
   const oembedMeta = needsOembed ? await fetchOembedMeta(videoId) : null;
-  const bundle = packYouTubeBundle(vrData, iosData, andData, videoId, oembedMeta);
+  const bundle = packYouTubeBundle(prodData, vrData, andData, videoId, oembedMeta);
   if (bundle.meta?.playable || bundle.f18 || bundle.hasAnyAdaptive) {
     await saveCache(key, 'ref', JSON.stringify(bundle), 'ref', '');
   }
@@ -463,11 +504,11 @@ async function fetchAdaptiveFmp4Stream(fmt, shouldCancel = null) {
   if (!total || total > TG_MAX_UPLOAD_BYTES) {
     throw new Error('STREAM_TOO_LARGE');
   }
-  const ua = fmt.ua || YT_VR_UA;
+  const ua = fmt.ua || YT_IOS_PROD_UA;
   const full = await fetchByteRangeSlice(fmt.url, { 'User-Agent': ua }, 0, total - 1, {
     chunkSize: 4 * 1024 * 1024,
     concurrency: 3,
-    useQueryRange: true,
+    useQueryRange: false,
     shouldCancel,
   });
   return { init: full, fragments: new Uint8Array(0) };
@@ -534,12 +575,17 @@ export async function inspectYouTubeVideo(urlOrId) {
   const videoId = /^[A-Za-z0-9_-]{11}$/.test(urlOrId) ? urlOrId : extractYouTubeId(urlOrId);
   if (!videoId) return null;
 
-  const [oembed, vrQuick] = await Promise.all([
+  const cookieStr = await getSavedYouTubeCookie();
+  const cookieHdr = cookieStr ? { Cookie: cookieStr } : null;
+
+  const [oembed, quickData] = await Promise.all([
     fetchOembedMeta(videoId, 1800),
-    fetchInnertubePlayer(videoId, YT_CLIENT_CONFIGS.ANDROID_VR, null, 1800),
+    cookieHdr
+      ? fetchInnertubePlayer(videoId, YT_CLIENT_CONFIGS.IOS_PRODUCER, cookieHdr, 1800)
+      : fetchInnertubePlayer(videoId, YT_CLIENT_CONFIGS.ANDROID_VR, null, 1800),
   ]);
 
-  const meta = extractVideoMeta(vrQuick, null, null, videoId, oembed);
+  const meta = extractVideoMeta(quickData, null, null, videoId, oembed);
   // Only mark hard unavailability when YouTube reports an actual unavailable/private video,
   // NOT datacenter bot-check LOGIN_REQUIRED (which the resolver or cookie can still handle).
   const isHardUnavailable =
@@ -566,6 +612,132 @@ export async function inspectYouTubeVideo(urlOrId) {
     hasFormats: !isHardUnavailable,
     inlineKeyboard,
   };
+}
+
+/**
+ * Resolve a YouTube stream directly from tgcloud via InnerTube (IOS_PRODUCER + repaired Cookie).
+ * Fast (~200 ms) and IP-matched to tgcloud; returns null when geo-blocked or unauthenticated so
+ * the caller can fall back to the remote Vercel resolver.
+ */
+export async function resolveDirectYouTube(videoId, quality = '720', forceFresh = false) {
+  const cookieStr = await getSavedYouTubeCookie();
+  if (!cookieStr) return null;
+  const bundle = await getYouTubeBundle(videoId, forceFresh).catch(() => null);
+  if (!bundle || bundle.meta?.isLive) return null;
+  const { meta, f18, pairs, hasAnyAdaptive } = bundle;
+  if (!f18 && !hasAnyAdaptive) return null;
+
+  const baseMeta = {
+    title: meta?.title || 'YouTube Video',
+    author: meta?.author || '',
+    lengthSeconds: Number(meta?.lengthSeconds || 0),
+    direct: true,
+    localDirect: true,
+  };
+
+  if (quality === 'audio') {
+    const pair = pairs['360'] || pairs['720'] || {};
+    if (pair.audio?.url) {
+      return {
+        ...baseMeta,
+        streamUrl: pair.audio.url,
+        videoUrl: null,
+        audioUrl: pair.audio.url,
+        videoBytes: 0,
+        audioBytes: Number(pair.audio.bytes || pair.audio.contentLength || 0),
+        videoInitEnd: 0,
+        videoIndexEnd: 0,
+        audioInitEnd: Number(pair.audio.initRange?.end || 0),
+        audioIndexEnd: Number(pair.audio.indexRange?.end || 0),
+        fallbackUrl: f18?.url || null,
+        fallbackBytes: Number(f18?.bytes || f18?.contentLength || 0),
+        width: 0,
+        height: 0,
+        filename: `${videoId}_audio.m4a`,
+        mimeType: 'audio/mp4',
+        headers: { 'User-Agent': pair.audio.ua || YT_IOS_PROD_UA },
+      };
+    }
+    if (f18?.url) {
+      return {
+        ...baseMeta,
+        streamUrl: f18.url,
+        videoUrl: f18.url,
+        audioUrl: null,
+        videoBytes: Number(f18.bytes || f18.contentLength || 0),
+        audioBytes: 0,
+        videoInitEnd: 0,
+        videoIndexEnd: 0,
+        audioInitEnd: 0,
+        audioIndexEnd: 0,
+        fallbackUrl: null,
+        fallbackBytes: 0,
+        width: Number(f18.width || 0),
+        height: Number(f18.h || 360),
+        filename: `${videoId}_360p.mp4`,
+        mimeType: 'video/mp4',
+        headers: { 'User-Agent': f18.ua || YT_AND_UA },
+      };
+    }
+    return null;
+  }
+
+  const targetKey = pairs[String(quality)] ? String(quality) : '720';
+  const pair = pairs[targetKey] || pairs['720'] || {};
+  const vBytes = Number(pair.video?.bytes || pair.video?.contentLength || 0);
+  const aBytes = Number(pair.audio?.bytes || pair.audio?.contentLength || 0);
+  const vInitEnd = Number(pair.video?.initRange?.end || 0);
+  const vIdxEnd = Number(pair.video?.indexRange?.end || 0);
+  const aInitEnd = Number(pair.audio?.initRange?.end || 0);
+  const aIdxEnd = Number(pair.audio?.indexRange?.end || 0);
+  const adaptiveFits = Boolean(pair.video?.url && pair.audio?.url && vBytes + aBytes > 0 && vBytes + aBytes <= TG_MAX_UPLOAD_BYTES);
+  const canSidxSplit = Boolean(pair.video?.url && pair.audio?.url && vIdxEnd > 0 && aIdxEnd > 0);
+
+  if (adaptiveFits || canSidxSplit) {
+    return {
+      ...baseMeta,
+      streamUrl: pair.video.url,
+      videoUrl: pair.video.url,
+      audioUrl: pair.audio.url,
+      videoBytes: vBytes,
+      audioBytes: aBytes,
+      videoInitEnd: vInitEnd,
+      videoIndexEnd: vIdxEnd,
+      audioInitEnd: aInitEnd,
+      audioIndexEnd: aIdxEnd,
+      fallbackUrl: f18?.url || null,
+      fallbackBytes: Number(f18?.bytes || f18?.contentLength || 0),
+      width: Number(pair.video.width || 0),
+      height: Number(pair.video.h || 0),
+      filename: `${videoId}_${pair.video.shortEdge || pair.video.h || quality}p.mp4`,
+      mimeType: 'video/mp4',
+      headers: { 'User-Agent': pair.video.ua || YT_IOS_PROD_UA },
+    };
+  }
+
+  if (f18?.url) {
+    return {
+      ...baseMeta,
+      streamUrl: f18.url,
+      videoUrl: f18.url,
+      audioUrl: null,
+      videoBytes: Number(f18.bytes || f18.contentLength || 0),
+      audioBytes: 0,
+      videoInitEnd: 0,
+      videoIndexEnd: 0,
+      audioInitEnd: 0,
+      audioIndexEnd: 0,
+      fallbackUrl: null,
+      fallbackBytes: 0,
+      width: Number(f18.width || 0),
+      height: Number(f18.h || 360),
+      filename: `${videoId}_360p.mp4`,
+      mimeType: 'video/mp4',
+      headers: { 'User-Agent': f18.ua || YT_AND_UA },
+    };
+  }
+
+  return null;
 }
 
 /**
@@ -653,6 +825,7 @@ export function extractResolvedPayload(job) {
     height: Number(job.height || 0),
     headers: job.headers && typeof job.headers === 'object' ? job.headers : null,
     direct: Boolean(job.direct),
+    localDirect: Boolean(job.localDirect),
   };
 }
 
@@ -671,14 +844,21 @@ async function fetchResolvedStreamBuffer(rawUrl, resolved, config, options) {
   try {
     return await fetchMediaBuffer(targetUrl, targetHeaders, options);
   } catch (err) {
-    if (
-      useProxy &&
-      !ownUrl &&
-      /^https?:\/\//i.test(rawUrl) &&
-      err?.code !== 'CANCELLED' &&
-      err?.code !== 'FILE_TOO_LARGE'
-    ) {
+    if (err?.code === 'CANCELLED' || err?.code === 'FILE_TOO_LARGE') throw err;
+    if (useProxy && !ownUrl && /^https?:\/\//i.test(rawUrl)) {
       return await fetchMediaBuffer(rawUrl, extraHeaders, options);
+    }
+    if (
+      !useProxy &&
+      !ownUrl &&
+      !resolved?.localDirect &&
+      config.baseUrl &&
+      /^https?:\/\//i.test(rawUrl) &&
+      /HTTP 403|HTTP 410/i.test(String(err?.message || ''))
+    ) {
+      const proxyUrl = normalizeResolverStreamUrl(rawUrl, config.baseUrl);
+      const proxyHeaders = buildResolverHeaders(config.token, extraHeaders);
+      return await fetchMediaBuffer(proxyUrl, proxyHeaders, options);
     }
     throw err;
   }
@@ -690,8 +870,21 @@ async function fetchResolvedRangeSlice(rawUrl, resolved, config, start, end, opt
   try {
     return await fetchByteRangeSlice(targetUrl, targetHeaders, start, end, sliceOpts);
   } catch (err) {
-    if (useProxy && !ownUrl && /^https?:\/\//i.test(rawUrl) && err?.code !== 'CANCELLED') {
+    if (err?.code === 'CANCELLED') throw err;
+    if (useProxy && !ownUrl && /^https?:\/\//i.test(rawUrl)) {
       return await fetchByteRangeSlice(rawUrl, extraHeaders, start, end, sliceOpts);
+    }
+    if (
+      !useProxy &&
+      !ownUrl &&
+      !resolved?.localDirect &&
+      config.baseUrl &&
+      /^https?:\/\//i.test(rawUrl) &&
+      /HTTP 403|HTTP 410/i.test(String(err?.message || ''))
+    ) {
+      const proxyUrl = normalizeResolverStreamUrl(rawUrl, config.baseUrl);
+      const proxyHeaders = buildResolverHeaders(config.token, extraHeaders);
+      return await fetchByteRangeSlice(proxyUrl, proxyHeaders, start, end, sliceOpts);
     }
     throw err;
   }
@@ -754,7 +947,7 @@ async function deliverDashSidxPart({
   const vSidx = vHead ? parseSidx(vHead, videoSpec.indexEnd + 1) : null;
   const aSidx = aHead ? parseSidx(aHead, audioSpec.indexEnd + 1) : null;
 
-  const parts = planDashSidxSplits(vSidx, aSidx, 42 * 1024 * 1024);
+  const parts = planDashSidxSplits(vSidx, aSidx, 26 * 1024 * 1024);
   const targetIdx = Math.max(1, Math.min(partIndex, parts.length));
   const part = parts[targetIdx - 1];
   const rangeLabel = `${formatDuration(part.startSec)} – ${formatDuration(part.endSec)}`;
@@ -768,7 +961,7 @@ async function deliverDashSidxPart({
     );
   }
 
-  const [vFrag, aFrag] = await Promise.all([
+  let [vFrag, aFrag] = await Promise.all([
     videoSpec && part.vRange ? fetchSeg(videoSpec, part.vRange[0], part.vRange[1]) : Promise.resolve(null),
     audioSpec && part.aRange ? fetchSeg(audioSpec, part.aRange[0], part.aRange[1]) : Promise.resolve(null),
   ]);
@@ -777,6 +970,8 @@ async function deliverDashSidxPart({
   const vInit = vHead && videoSpec.initEnd ? vHead.subarray(0, videoSpec.initEnd + 1) : vHead;
   const aInit = aHead && audioSpec.initEnd ? aHead.subarray(0, audioSpec.initEnd + 1) : aHead;
   const muxed = muxDashSidxPart(vInit, vFrag, aInit, aFrag, part, { audioOnly });
+  vFrag = null;
+  aFrag = null;
 
   const partHeader = parts.length > 1
     ? `${audioOnly ? '🎵' : '🎬'} <b>Part ${targetIdx}/${parts.length}</b> (${rangeLabel})`
@@ -839,12 +1034,13 @@ export async function deliverYouTubeResolved({
       : null);
   const caption = info ? buildCaption(info, videoId) : '';
   const config = await getResolverConfig();
+  const TG_SAFE_MUX_BYTES = 26 * 1024 * 1024;
 
   if (quality === 'audio') {
     const audioTarget = resolved?.audioUrl || resolved?.streamUrl;
     if (!audioTarget) throw new Error('Resolver returned no audio URL');
-    // Long audio > 48 MB (e.g., 16-hour video) -> split cleanly via DASH sidx!
-    if (resolved?.audioUrl && resolved?.audioBytes > TG_MAX_UPLOAD_BYTES && resolved?.audioIndexEnd > 0) {
+    // Long audio > 26 MB (stays safely under tgcloud's 128 MB V8 isolate limit!) -> split cleanly via DASH sidx
+    if (resolved?.audioUrl && resolved?.audioBytes > TG_SAFE_MUX_BYTES && resolved?.audioIndexEnd > 0) {
       return await deliverDashSidxPart({
         chatId,
         videoId,
@@ -867,12 +1063,18 @@ export async function deliverYouTubeResolved({
         },
       });
     }
-    let buf = await fetchResolvedStreamBuffer(audioTarget, resolved, config, {
-      maxBytes: TG_MAX_UPLOAD_BYTES,
-      chunkSize: 4 * 1024 * 1024,
-      concurrency: 3,
-      shouldCancel,
-    });
+    let buf = resolved?.audioBytes > 0
+      ? await fetchResolvedRangeSlice(audioTarget, resolved, config, 0, resolved.audioBytes - 1, {
+          chunkSize: 4 * 1024 * 1024,
+          concurrency: 3,
+          shouldCancel,
+        })
+      : await fetchResolvedStreamBuffer(audioTarget, resolved, config, {
+          maxBytes: TG_MAX_UPLOAD_BYTES,
+          chunkSize: 4 * 1024 * 1024,
+          concurrency: 3,
+          shouldCancel,
+        });
     let fmt = detectAudioFormat(buf, resolved?.filename, resolved?.mimeType);
     if (fmt.ext === 'm4a' && hasMoofBox(buf)) {
       try {
@@ -907,26 +1109,42 @@ export async function deliverYouTubeResolved({
 
   const total = (resolved?.videoBytes || 0) + (resolved?.audioBytes || 0);
   if (resolved?.videoUrl && resolved?.audioUrl) {
-    if (total === 0 || total <= TG_MAX_UPLOAD_BYTES) {
-      const [vBuf, aBuf] = await Promise.all([
-        fetchResolvedStreamBuffer(resolved.videoUrl, resolved, config, {
-          maxBytes: TG_MAX_UPLOAD_BYTES,
-          chunkSize: 4 * 1024 * 1024,
-          concurrency: 3,
-          shouldCancel,
-        }),
-        fetchResolvedStreamBuffer(resolved.audioUrl, resolved, config, {
-          maxBytes: TG_MAX_UPLOAD_BYTES,
-          chunkSize: 4 * 1024 * 1024,
-          concurrency: 3,
-          shouldCancel,
-        }),
+    const canSidx = resolved.videoIndexEnd > 0 && resolved.audioIndexEnd > 0;
+    const directLimit = canSidx ? TG_SAFE_MUX_BYTES : TG_MAX_UPLOAD_BYTES;
+    if (total === 0 || total <= directLimit) {
+      let [vBuf, aBuf] = await Promise.all([
+        resolved.videoBytes > 0
+          ? fetchResolvedRangeSlice(resolved.videoUrl, resolved, config, 0, resolved.videoBytes - 1, {
+              chunkSize: 4 * 1024 * 1024,
+              concurrency: 3,
+              shouldCancel,
+            })
+          : fetchResolvedStreamBuffer(resolved.videoUrl, resolved, config, {
+              maxBytes: TG_MAX_UPLOAD_BYTES,
+              chunkSize: 4 * 1024 * 1024,
+              concurrency: 3,
+              shouldCancel,
+            }),
+        resolved.audioBytes > 0
+          ? fetchResolvedRangeSlice(resolved.audioUrl, resolved, config, 0, resolved.audioBytes - 1, {
+              chunkSize: 4 * 1024 * 1024,
+              concurrency: 3,
+              shouldCancel,
+            })
+          : fetchResolvedStreamBuffer(resolved.audioUrl, resolved, config, {
+              maxBytes: TG_MAX_UPLOAD_BYTES,
+              chunkSize: 4 * 1024 * 1024,
+              concurrency: 3,
+              shouldCancel,
+            }),
       ]);
       if (shouldCancel && (await shouldCancel())) throw new Error('CANCELLED_BY_USER');
       const muxed = muxFmp4StreamsToProgressive([
         { init: vBuf, fragments: new Uint8Array(0) },
         { init: aBuf, fragments: new Uint8Array(0) },
       ]);
+      vBuf = null;
+      aBuf = null;
       const sent = await sendBufferAsVideo(chatId, muxed.buffer, {
         caption,
         replyToMsgId,
@@ -941,8 +1159,8 @@ export async function deliverYouTubeResolved({
       return sent;
     }
 
-    // Long/HD video > 48 MB -> split in true HD via DASH sidx (no manual Part buttons; task auto-delivers all parts!)
-    if (resolved.videoIndexEnd > 0 && resolved.audioIndexEnd > 0) {
+    // Long/HD video > 26 MB -> split in true HD via DASH sidx (no manual Part buttons; task auto-delivers all parts!)
+    if (canSidx) {
       try {
         return await deliverDashSidxPart({
           chatId,
@@ -1238,7 +1456,7 @@ export async function deliverYouTubeCommunityPost({
 }
 
 export async function getYouTubeMeta(videoId) {
-  const cachedRow = await getCachedEntry(`ytinfo:${videoId}`, 'ref', YTINFO_TTL_SEC).catch(() => null);
+  const cachedRow = await getCachedEntry(`ytinfo:v2:${videoId}`, 'ref', YTINFO_TTL_SEC).catch(() => null);
   if (cachedRow?.fileId) {
     try {
       const parsed = JSON.parse(cachedRow.fileId);
@@ -1314,10 +1532,12 @@ export async function handleYouTubeDownload(
       return;
     }
 
-    // 1. AUDIO (.m4a) EXTRACTION (Direct adaptive <= 48 MB, sidx split > 48 MB, OR remote MOOV extraction from f18)
+    const TG_SAFE_MUX_BYTES = 26 * 1024 * 1024;
+
+    // 1. AUDIO (.m4a) EXTRACTION (Direct adaptive <= 26 MB, sidx split > 26 MB, OR remote MOOV extraction from f18)
     if (quality === 'audio') {
       const pair = pairs['360'] || pairs['720'] || {};
-      if (pair.audio && pair.audio.bytes > TG_MAX_UPLOAD_BYTES && Number(pair.audio.indexRange?.end || 0) > 0) {
+      if (pair.audio && pair.audio.bytes > TG_SAFE_MUX_BYTES && Number(pair.audio.indexRange?.end || 0) > 0) {
         try {
           return await deliverDashSidxPart({
             chatId,
@@ -1334,10 +1554,10 @@ export async function handleYouTubeDownload(
             videoSpec: null,
             audioSpec: {
               url: pair.audio.url,
-              headers: { 'User-Agent': pair.audio.ua || YT_VR_UA },
+              headers: { 'User-Agent': pair.audio.ua || YT_IOS_PROD_UA },
               initEnd: Number(pair.audio.initRange?.end || 0),
               indexEnd: Number(pair.audio.indexRange?.end || 0),
-              useQueryRange: true,
+              useQueryRange: false,
             },
           });
         } catch (err) {
@@ -1430,22 +1650,25 @@ export async function handleYouTubeDownload(
       return sent;
     }
 
-    // 2. HD MUXED VIDEO (Direct <= 48 MB OR sidx DASH split > 48 MB!)
+    // 2. ADAPTIVE MUXED VIDEO (All qualities 360p-1080p: Direct <= 26 MB OR sidx DASH split > 26 MB!)
     const targetKey = pairs[String(quality)] ? String(quality) : '720';
     const pair = pairs[targetKey] || pairs['720'] || {};
     const combinedBytes = (pair.video?.bytes || 0) + (pair.audio?.bytes || 0);
-    if (quality !== '360' && pair.video && pair.audio && combinedBytes > 0) {
-      if (combinedBytes <= TG_MAX_UPLOAD_BYTES) {
+    if (pair.video && pair.audio && combinedBytes > 0) {
+      const labelQ = pair.video.shortEdge || pair.video.h || quality;
+      const canSidx = Number(pair.video.indexRange?.end || 0) > 0 && Number(pair.audio.indexRange?.end || 0) > 0;
+      const directLimit = canSidx ? TG_SAFE_MUX_BYTES : TG_MAX_UPLOAD_BYTES;
+      if (combinedBytes <= directLimit) {
         try {
           const totalMb = (combinedBytes / 1048576).toFixed(1);
           await safeEditMessage(
             chatId,
             msgId,
-            `📥 <b>Downloading ${pair.video.h}p + AAC (${totalMb} MB)...</b>`,
+            `📥 <b>Downloading ${labelQ}p + AAC (${totalMb} MB)...</b>`,
             cancelMarkup
           );
 
-          const [vStream, aStream] = await Promise.all([
+          let [vStream, aStream] = await Promise.all([
             fetchAdaptiveFmp4Stream(pair.video, shouldCancel),
             fetchAdaptiveFmp4Stream(pair.audio, shouldCancel),
           ]);
@@ -1453,10 +1676,12 @@ export async function handleYouTubeDownload(
 
           await safeEditMessage(chatId, msgId, '📤 <b>Muxing & uploading MP4...</b>');
           const muxed = muxFmp4StreamsToProgressive([vStream, aStream]);
+          vStream = null;
+          aStream = null;
           const sent = await sendBufferAsVideo(chatId, muxed.buffer, {
             caption,
             replyToMsgId,
-            filename: `yt_${videoId}_${pair.video.h}p.mp4`,
+            filename: `yt_${videoId}_${labelQ}p.mp4`,
             width: muxed.width || pair.video.width || 0,
             height: muxed.height || pair.video.h || 0,
             duration: meta.lengthSeconds || muxed.durationSec,
@@ -1486,19 +1711,19 @@ export async function handleYouTubeDownload(
             cancelMarkup,
             videoSpec: {
               url: pair.video.url,
-              headers: { 'User-Agent': pair.video.ua || YT_VR_UA },
+              headers: { 'User-Agent': pair.video.ua || YT_IOS_PROD_UA },
               initEnd: Number(pair.video.initRange?.end || 0),
               indexEnd: Number(pair.video.indexRange?.end || 0),
               width: pair.video.width,
               height: pair.video.h,
-              useQueryRange: true,
+              useQueryRange: false,
             },
             audioSpec: {
               url: pair.audio.url,
-              headers: { 'User-Agent': pair.audio.ua || YT_VR_UA },
+              headers: { 'User-Agent': pair.audio.ua || YT_IOS_PROD_UA },
               initEnd: Number(pair.audio.initRange?.end || 0),
               indexEnd: Number(pair.audio.indexRange?.end || 0),
-              useQueryRange: true,
+              useQueryRange: false,
             },
           });
         } catch (err) {
@@ -1546,7 +1771,7 @@ export async function handleYouTubeDownload(
     } catch (err) {
       const msg = String(err?.message || '');
       if (bundle.fromCache && /HTTP 403|HTTP 410|HTTP 404/i.test(msg)) {
-        await invalidateCacheEntry(`ytinfo:${videoId}`, 'ref');
+        await invalidateCacheEntry(`ytinfo:v2:${videoId}`, 'ref');
         bundle = await getYouTubeBundle(videoId, true);
         if (shouldCancel && (await shouldCancel())) throw new Error('CANCELLED_BY_USER');
         return await runWithBundle(bundle);
