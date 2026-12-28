@@ -242,7 +242,11 @@ export default async function (message, ctx) {
     ) {
       cleanedCookie = cleanedCookie.slice(1, -1).trim();
     }
-    cleanedCookie = cleanedCookie.replace(/^cookie\s*:\s*/i, '').replace(/[\r\n]+/g, '; ').trim();
+    cleanedCookie = cleanedCookie
+      .replace(/^cookie\s*:\s*/i, '')
+      .replace(/[\r\n]+/g, '; ')
+      .replace(/(^|;\s*)(?<!__)Secure-/g, '$1__Secure-')
+      .trim();
     if (!/SAPISID=|__Secure-1PSID=|__Secure-3PAPISID=/.test(cleanedCookie)) {
       return await tgCall('sendMessage', { chat_id: chatId, text: '❌ Cookie must include SAPISID, __Secure-3PAPISID, or __Secure-1PSID.' });
     }

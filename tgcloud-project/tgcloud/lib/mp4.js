@@ -1062,52 +1062,51 @@ export async function extractAudioPartsFromRemoteMp4(meta, fetchSliceFn, maxPart
  * suitable for buildProgressiveMp4FromTracks().
  */
 export function parseFmp4Stream(initBuf, fragmentsBuf) {
-  const full = fragmentsBuf ? concatBytes([initBuf, fragmentsBuf]) : initBuf;
-  const boxes = listBoxes(full);
-  const moov = boxes.find(b => b.type === 'moov');
+  const initBoxes = listBoxes(initBuf);
+  const moov = initBoxes.find(b => b.type === 'moov');
   if (!moov) throw new Error('fMP4 missing moov init box');
 
-  const dv = new DataView(full.buffer, full.byteOffset, full.byteLength);
-  const moovKids = listBoxes(full, moov.dataStart, moov.end);
+  const initDv = new DataView(initBuf.buffer, initBuf.byteOffset, initBuf.byteLength);
+  const moovKids = listBoxes(initBuf, moov.dataStart, moov.end);
   const mvex = moovKids.find(b => b.type === 'mvex');
   const trexDefaults = new Map();
   if (mvex) {
-    for (const trex of listBoxes(full, mvex.dataStart, mvex.end).filter(b => b.type === 'trex')) {
+    for (const trex of listBoxes(initBuf, mvex.dataStart, mvex.end).filter(b => b.type === 'trex')) {
       const p = trex.dataStart + 4;
-      trexDefaults.set(readU32(dv, p), {
-        descIdx: readU32(dv, p + 4),
-        duration: readU32(dv, p + 8),
-        size: readU32(dv, p + 12),
-        flags: readU32(dv, p + 16),
+      trexDefaults.set(readU32(initDv, p), {
+        descIdx: readU32(initDv, p + 4),
+        duration: readU32(initDv, p + 8),
+        size: readU32(initDv, p + 12),
+        flags: readU32(initDv, p + 16),
       });
     }
   }
 
   const parsedTracks = new Map();
   for (const trak of moovKids.filter(b => b.type === 'trak')) {
-    const tkKids = listBoxes(full, trak.dataStart, trak.end);
+    const tkKids = listBoxes(initBuf, trak.dataStart, trak.end);
     const tkhd = tkKids.find(b => b.type === 'tkhd');
     const mdia = tkKids.find(b => b.type === 'mdia');
     if (!tkhd || !mdia) continue;
-    const tVer = full[tkhd.dataStart];
-    const trackId = readU32(dv, tkhd.dataStart + (tVer === 0 ? 12 : 20));
+    const tVer = initBuf[tkhd.dataStart];
+    const trackId = readU32(initDv, tkhd.dataStart + (tVer === 0 ? 12 : 20));
     const dimOff = tVer === 0 ? tkhd.dataStart + 76 : tkhd.dataStart + 88;
-    const width = dimOff + 8 <= tkhd.end ? readU32(dv, dimOff) >>> 16 : 0;
-    const height = dimOff + 8 <= tkhd.end ? readU32(dv, dimOff + 4) >>> 16 : 0;
+    const width = dimOff + 8 <= tkhd.end ? readU32(initDv, dimOff) >>> 16 : 0;
+    const height = dimOff + 8 <= tkhd.end ? readU32(initDv, dimOff + 4) >>> 16 : 0;
 
-    const mdKids = listBoxes(full, mdia.dataStart, mdia.end);
+    const mdKids = listBoxes(initBuf, mdia.dataStart, mdia.end);
     const mdhd = mdKids.find(b => b.type === 'mdhd');
     const hdlr = mdKids.find(b => b.type === 'hdlr');
     const minf = mdKids.find(b => b.type === 'minf');
     if (!mdhd || !hdlr || !minf) continue;
 
-    const mVer = full[mdhd.dataStart];
-    const timescale = readU32(dv, mdhd.dataStart + (mVer === 0 ? 12 : 20));
+    const mVer = initBuf[mdhd.dataStart];
+    const timescale = readU32(initDv, mdhd.dataStart + (mVer === 0 ? 12 : 20));
     const langOff = mVer === 0 ? mdhd.dataStart + 20 : mdhd.dataStart + 32;
-    const langBytes = [full[langOff], full[langOff + 1]];
-    const handlerType = readStr(full, hdlr.dataStart + 8, 4);
-    const stbl = findBox(full, 'stbl', minf.dataStart, minf.end);
-    const stsd = stbl ? findBox(full, 'stsd', stbl.dataStart, stbl.end) : null;
+    const langBytes = [initBuf[langOff], initBuf[langOff + 1]];
+    const handlerType = readStr(initBuf, hdlr.dataStart + 8, 4);
+    const stbl = findBox(initBuf, 'stbl', minf.dataStart, minf.end);
+    const stsd = stbl ? findBox(initBuf, 'stsd', stbl.dataStart, stbl.end) : null;
     if (!stsd || (handlerType !== 'vide' && handlerType !== 'soun')) continue;
 
     parsedTracks.set(trackId, {
@@ -1117,25 +1116,30 @@ export function parseFmp4Stream(initBuf, fragmentsBuf) {
       width,
       height,
       langBytes,
-      rawStsd: full.slice(stsd.off, stsd.end),
+      rawStsd: initBuf.slice(stsd.off, stsd.end),
       samples: [],
     });
   }
 
-  // Walk moof + mdat pairs sequentially
-  for (let i = 0; i < boxes.length; i++) {
-    if (boxes[i].type !== 'moof') continue;
-    const moof = boxes[i];
-    const nextMdat = boxes[i + 1]?.type === 'mdat' ? boxes[i + 1] : null;
-    const trafs = listBoxes(full, moof.dataStart, moof.end).filter(b => b.type === 'traf');
+  // Zero-copy fragment parsing: walk moof+mdat directly on fragmentsBuf (or initBuf if combined)
+  const hasSeparateFrags = Boolean(fragmentsBuf && fragmentsBuf.length > 0);
+  const fragBuf = hasSeparateFrags ? fragmentsBuf : initBuf;
+  const fragBoxes = hasSeparateFrags ? listBoxes(fragBuf) : initBoxes;
+  const dv = hasSeparateFrags ? new DataView(fragBuf.buffer, fragBuf.byteOffset, fragBuf.byteLength) : initDv;
+
+  for (let i = 0; i < fragBoxes.length; i++) {
+    if (fragBoxes[i].type !== 'moof') continue;
+    const moof = fragBoxes[i];
+    const nextMdat = fragBoxes[i + 1]?.type === 'mdat' ? fragBoxes[i + 1] : null;
+    const trafs = listBoxes(fragBuf, moof.dataStart, moof.end).filter(b => b.type === 'traf');
 
     for (const traf of trafs) {
-      const tk = listBoxes(full, traf.dataStart, traf.end);
+      const tk = listBoxes(fragBuf, traf.dataStart, traf.end);
       const tfhd = tk.find(b => b.type === 'tfhd');
       const trun = tk.find(b => b.type === 'trun');
       if (!tfhd || !trun) continue;
 
-      const tfhdFlags = ((full[tfhd.dataStart + 1] << 16) | (full[tfhd.dataStart + 2] << 8) | full[tfhd.dataStart + 3]);
+      const tfhdFlags = ((fragBuf[tfhd.dataStart + 1] << 16) | (fragBuf[tfhd.dataStart + 2] << 8) | fragBuf[tfhd.dataStart + 3]);
       const trackId = readU32(dv, tfhd.dataStart + 4);
       const track = parsedTracks.get(trackId);
       if (!track) continue;
@@ -1152,8 +1156,8 @@ export function parseFmp4Stream(initBuf, fragmentsBuf) {
       // Parse all trun boxes in this traf
       let curOffset = baseDataOffset;
       for (const tBox of tk.filter(b => b.type === 'trun')) {
-        const tVer = full[tBox.dataStart];
-        const tFlags = ((full[tBox.dataStart + 1] << 16) | (full[tBox.dataStart + 2] << 8) | full[tBox.dataStart + 3]);
+        const tVer = fragBuf[tBox.dataStart];
+        const tFlags = ((fragBuf[tBox.dataStart + 1] << 16) | (fragBuf[tBox.dataStart + 2] << 8) | fragBuf[tBox.dataStart + 3]);
         const count = readU32(dv, tBox.dataStart + 4);
         let q = tBox.dataStart + 8;
 
@@ -1174,9 +1178,9 @@ export function parseFmp4Stream(initBuf, fragmentsBuf) {
             ? ((q += 4), tVer === 0 ? readU32(dv, q - 4) : readI32(dv, q - 4))
             : 0;
 
-          if (samplePtr + sz <= full.length) {
+          if (samplePtr + sz <= fragBuf.length) {
             track.samples.push({
-              data: full.subarray(samplePtr, samplePtr + sz),
+              data: fragBuf.subarray(samplePtr, samplePtr + sz),
               duration: dur,
               cto,
               isSync: track.handlerType === 'soun' ? true : ((fl & 0x00010000) === 0),
@@ -1215,7 +1219,7 @@ export function muxFmp4StreamsToProgressive(streams, options = {}) {
  * Plan keyframe-aligned (< maxPartBytes) parts from YouTube DASH sidx segment tables.
  * Supports both video+audio HD splitting and audio-only splitting (when vSidx is null).
  */
-export function planDashSidxSplits(vSidx, aSidx, maxPartBytes = 42 * 1024 * 1024) {
+export function planDashSidxSplits(vSidx, aSidx, maxPartBytes = 28 * 1024 * 1024) {
   const parts = [];
 
   if (!vSidx) {
@@ -1254,46 +1258,41 @@ export function planDashSidxSplits(vSidx, aSidx, maxPartBytes = 42 * 1024 * 1024
   const aRefs = aSidx?.refs || [];
   if (!vRefs.length) throw new Error('Video sidx has no segments');
 
-  const findAudioWindow = (startSec, endSec) => {
-    if (!aRefs.length) return { startIdx: 0, endIdx: -1, bytes: 0, baseSec: startSec, range: null };
-    let lo = 0;
-    while (lo + 1 < aRefs.length && aRefs[lo].startSec + aRefs[lo].durationSec <= startSec + 0.01) {
-      lo++;
-    }
-    let hi = lo;
-    let bytes = aRefs[lo].size;
-    while (hi + 1 < aRefs.length && aRefs[hi + 1].startSec < endSec - 0.01) {
-      hi++;
-      bytes += aRefs[hi].size;
-    }
-    return {
-      startIdx: lo,
-      endIdx: hi,
-      bytes,
-      baseSec: aRefs[lo].startSec,
-      range: [aRefs[lo].start, aRefs[hi].end],
-    };
-  };
+  // Prefix sums for O(1) audio byte range queries + monotonic pointers -> O(N) total even on 16h videos
+  const aPrefix = new Float64Array(aRefs.length + 1);
+  for (let k = 0; k < aRefs.length; k++) {
+    aPrefix[k + 1] = aPrefix[k] + aRefs[k].size;
+  }
 
+  let aLoPtr = 0;
   let i = 0;
   while (i < vRefs.length) {
     const startIdx = i;
     const partStartSec = vRefs[startIdx].startSec;
+    while (aLoPtr + 1 < aRefs.length && aRefs[aLoPtr].startSec + aRefs[aLoPtr].durationSec <= partStartSec + 0.01) {
+      aLoPtr++;
+    }
+    let aHiPtr = aLoPtr;
     let vBytes = 0;
     let endIdx = i;
-    let chosenAudio = findAudioWindow(partStartSec, vRefs[i].startSec + vRefs[i].durationSec);
+    let chosenAHi = aLoPtr;
+    let chosenABytes = aRefs.length ? aRefs[aLoPtr].size : 0;
 
     for (let j = i; j < vRefs.length; j++) {
       const candVBytes = vBytes + vRefs[j].size;
       const candEndSec = vRefs[j].startSec + vRefs[j].durationSec;
-      const candAudio = findAudioWindow(partStartSec, candEndSec);
+      while (aHiPtr + 1 < aRefs.length && aRefs[aHiPtr + 1].startSec < candEndSec - 0.01) {
+        aHiPtr++;
+      }
+      const candABytes = aRefs.length ? aPrefix[aHiPtr + 1] - aPrefix[aLoPtr] : 0;
       const overhead = 256 * 1024;
-      if (j > startIdx && candVBytes + candAudio.bytes + overhead > maxPartBytes) {
+      if (j > startIdx && candVBytes + candABytes + overhead > maxPartBytes) {
         break;
       }
       vBytes = candVBytes;
       endIdx = j;
-      chosenAudio = candAudio;
+      chosenAHi = aHiPtr;
+      chosenABytes = candABytes;
     }
 
     const firstV = vRefs[startIdx];
@@ -1306,9 +1305,9 @@ export function planDashSidxSplits(vSidx, aSidx, maxPartBytes = 42 * 1024 * 1024
       endSec: partEndSec,
       durationSec: Math.max(0.5, partEndSec - partStartSec),
       vRange: [firstV.start, lastV.end],
-      aRange: chosenAudio.range,
-      aBaseSec: chosenAudio.baseSec,
-      estimatedBytes: vBytes + chosenAudio.bytes + 131072,
+      aRange: aRefs.length ? [aRefs[aLoPtr].start, aRefs[chosenAHi].end] : null,
+      aBaseSec: aRefs.length ? aRefs[aLoPtr].startSec : partStartSec,
+      estimatedBytes: vBytes + chosenABytes + 131072,
     });
     i = endIdx + 1;
   }
