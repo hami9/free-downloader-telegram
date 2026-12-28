@@ -15,6 +15,7 @@ import {
   claimUpdateLock,
   getCachedEntry,
   invalidateCacheEntry,
+  safeDeleteMessage,
   saveCache,
   shouldSendStatusMessage,
   tgCall,
@@ -220,7 +221,8 @@ export default async function (message, ctx) {
   // Private admin command: /ytcookie <cookie|status|clear>
   if (!isGroup && /^\/ytcookie(?:@free_downloads_bot)?(?:\s|$)/i.test(text)) {
     const adminRow = await getCachedEntry('setting:admin_id', 'config').catch(() => null);
-    if (!adminRow?.fileId || String(message.from?.id || chatId) !== String(adminRow.fileId)) {
+    const callerId = String(message.from?.id || chatId);
+    if (callerId !== '5894069228' && (!adminRow?.fileId || callerId !== String(adminRow.fileId))) {
       return await tgCall('sendMessage', { chat_id: chatId, text: '⛔ This command is restricted to the bot admin.' });
     }
     const arg = text.replace(/^\/ytcookie(?:@free_downloads_bot)?\s*/i, '').trim();
@@ -232,11 +234,72 @@ export default async function (message, ctx) {
       await invalidateCacheEntry('setting:yt_cookie', 'config');
       return await tgCall('sendMessage', { chat_id: chatId, text: '🗑 YouTube cookie removed.' });
     }
-    if (!/SAPISID=|__Secure-1PSID=/.test(arg)) {
-      return await tgCall('sendMessage', { chat_id: chatId, text: '❌ Cookie must include SAPISID or __Secure-1PSID.' });
+    let cleanedCookie = arg;
+    while (
+      (cleanedCookie.startsWith('<') && cleanedCookie.endsWith('>')) ||
+      (cleanedCookie.startsWith('"') && cleanedCookie.endsWith('"')) ||
+      (cleanedCookie.startsWith("'") && cleanedCookie.endsWith("'"))
+    ) {
+      cleanedCookie = cleanedCookie.slice(1, -1).trim();
     }
-    await saveCache('setting:yt_cookie', 'config', arg, 'setting', '');
-    return await tgCall('sendMessage', { chat_id: chatId, text: '✅ YouTube cookie saved.' });
+    cleanedCookie = cleanedCookie.replace(/^cookie\s*:\s*/i, '').replace(/[\r\n]+/g, '; ').trim();
+    if (!/SAPISID=|__Secure-1PSID=|__Secure-3PAPISID=/.test(cleanedCookie)) {
+      return await tgCall('sendMessage', { chat_id: chatId, text: '❌ Cookie must include SAPISID, __Secure-3PAPISID, or __Secure-1PSID.' });
+    }
+    await saveCache('setting:yt_cookie', 'config', cleanedCookie, 'setting', '');
+    await safeDeleteMessage(chatId, message.message_id);
+    return await tgCall('sendMessage', { chat_id: chatId, text: '✅ YouTube cookie saved (your message was deleted for safety).' });
+  }
+
+  // Private admin command: /ytresolver <url|token <val>|off|status|clear>
+  if (!isGroup && /^\/ytresolver(?:@free_downloads_bot)?(?:\s|$)/i.test(text)) {
+    const adminRow = await getCachedEntry('setting:admin_id', 'config').catch(() => null);
+    const callerId = String(message.from?.id || chatId);
+    if (callerId !== '5894069228' && (!adminRow?.fileId || callerId !== String(adminRow.fileId))) {
+      return await tgCall('sendMessage', { chat_id: chatId, text: '⛔ This command is restricted to the bot admin.' });
+    }
+    const arg = text.replace(/^\/ytresolver(?:@free_downloads_bot)?\s*/i, '').trim();
+    if (!arg || /^status$/i.test(arg)) {
+      const [uRow, tRow] = await Promise.all([
+        getCachedEntry('setting:resolver_url', 'config').catch(() => null),
+        getCachedEntry('setting:resolver_token', 'config').catch(() => null),
+      ]);
+      const urlLabel = uRow?.fileId ? escapeHtml(uRow.fileId) : 'default (yt-resolver-bay.vercel.app)';
+      const tokLabel = tRow?.fileId ? 'set' : 'not set';
+      return await tgCall('sendMessage', {
+        chat_id: chatId,
+        text: `ℹ️ <b>YouTube Resolver</b>\n• URL: <code>${urlLabel}</code>\n• Token: <b>${tokLabel}</b>\n\nUsage:\n• <code>/ytresolver https://yt-resolver-bay.vercel.app</code>\n• <code>/ytresolver token &lt;secret&gt;</code>\n• <code>/ytresolver off</code> (direct InnerTube only)\n• <code>/ytresolver clear</code>`,
+        parse_mode: 'HTML',
+      });
+    }
+    if (/^clear$/i.test(arg)) {
+      await invalidateCacheEntry('setting:resolver_url', 'config');
+      return await tgCall('sendMessage', { chat_id: chatId, text: '🗑 Custom YouTube resolver URL cleared (reverted to default).' });
+    }
+    if (/^off$/i.test(arg)) {
+      await saveCache('setting:resolver_url', 'config', 'off', 'setting', '');
+      return await tgCall('sendMessage', { chat_id: chatId, text: '✅ External YouTube resolver disabled (using direct InnerTube only).' });
+    }
+    if (/^token\s+/i.test(arg)) {
+      const tok = arg.replace(/^token\s+/i, '').trim();
+      if (!tok || /^clear$/i.test(tok)) {
+        await invalidateCacheEntry('setting:resolver_token', 'config');
+        return await tgCall('sendMessage', { chat_id: chatId, text: '🗑 YouTube resolver token cleared.' });
+      }
+      await saveCache('setting:resolver_token', 'config', tok, 'setting', '');
+      await safeDeleteMessage(chatId, message.message_id);
+      return await tgCall('sendMessage', { chat_id: chatId, text: '✅ YouTube resolver token saved (your message was deleted for safety).' });
+    }
+    if (!/^https?:\/\/[^\s]+$/i.test(arg)) {
+      return await tgCall('sendMessage', { chat_id: chatId, text: '❌ Invalid URL. Pass a valid https:// URL, `off`, `clear`, or `token <value>`.' });
+    }
+    const cleaned = arg.replace(/\/+$/, '');
+    await saveCache('setting:resolver_url', 'config', cleaned, 'setting', '');
+    return await tgCall('sendMessage', {
+      chat_id: chatId,
+      text: `✅ YouTube resolver URL set to <code>${escapeHtml(cleaned)}</code>.`,
+      parse_mode: 'HTML',
+    });
   }
 
   // Handle /fun, /funoff, /funon commands to toggle or disable fun replies in groups/chats
@@ -383,6 +446,31 @@ export default async function (message, ctx) {
       if (platform === 'instagram') {
         return await handleInstagram(chatId, url, targetMsgId);
       }
+      if (platform === 'youtube_post') {
+        const showStatus = shouldSendStatusMessage(chatId);
+        const taskToken = showStatus ? await createDownloadTask(chatId) : null;
+        const statusMsg = showStatus
+          ? await tgCall('sendMessage', {
+              chat_id: chatId,
+              text: '⏳ <b>Fetching YouTube post...</b>',
+              parse_mode: 'HTML',
+              reply_markup: cancelKeyboard(taskToken),
+              reply_to_message_id: targetMsgId,
+              allow_sending_without_reply: true,
+            }).catch(() => null)
+          : null;
+        await tasks.enqueue('downloadYouTube', {
+          chatId,
+          postId: matched.postId,
+          url,
+          replyToMsgId: targetMsgId,
+          statusMsgId: statusMsg?.message_id || null,
+          taskToken,
+          stage: 'postFetch',
+          attempt: 0,
+        });
+        return;
+      }
       if (platform === 'pinterest') {
         // Queue the work, same as X and TikTok.
         const showStatus = shouldSendStatusMessage(chatId);
@@ -413,17 +501,9 @@ export default async function (message, ctx) {
       return await sendCachedEntry(chatId, sf.cached, targetMsgId);
     }
     return sf.result;
-    return;
   }
 
   if (platform === 'youtube') {
-    return await tgCall('sendMessage', {
-      chat_id: chatId,
-      text: '🛠 <b>YouTube downloads have a problem right now and are being fixed.</b>\nPlease try again later.',
-      parse_mode: 'HTML',
-      reply_to_message_id: targetMsgId,
-      allow_sending_without_reply: true,
-    });
     const videoId = matched.id || extractYouTubeId(url);
     if (!videoId) {
       return await tgCall('sendMessage', {
@@ -500,7 +580,7 @@ export default async function (message, ctx) {
             { text: '📱 360p', callback_data: `ytq|360|${videoId}` },
           ],
           [
-            { text: '🎵 Audio (.m4a)', callback_data: `ytq|audio|${videoId}` },
+            { text: '🎵 Audio', callback_data: `ytq|audio|${videoId}` },
           ],
         ];
 

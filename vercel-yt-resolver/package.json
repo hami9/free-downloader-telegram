@@ -1,0 +1,9 @@
+{
+  "name": "yt-resolver",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "bgutils-js": "^4.0.3",
+    "jsdom": "^25.0.0"
+  }
+}

@@ -1210,3 +1210,153 @@ export function muxFmp4StreamsToProgressive(streams, options = {}) {
     durationSec,
   };
 }
+
+/**
+ * Plan keyframe-aligned (< maxPartBytes) parts from YouTube DASH sidx segment tables.
+ * Supports both video+audio HD splitting and audio-only splitting (when vSidx is null).
+ */
+export function planDashSidxSplits(vSidx, aSidx, maxPartBytes = 42 * 1024 * 1024) {
+  const parts = [];
+
+  if (!vSidx) {
+    const aRefs = aSidx?.refs || [];
+    if (!aRefs.length) throw new Error('Audio sidx has no segments');
+    let i = 0;
+    while (i < aRefs.length) {
+      const startIdx = i;
+      let bytes = 0;
+      let endIdx = i;
+      for (let j = i; j < aRefs.length; j++) {
+        if (j > startIdx && bytes + aRefs[j].size + 128 * 1024 > maxPartBytes) break;
+        bytes += aRefs[j].size;
+        endIdx = j;
+      }
+      const first = aRefs[startIdx];
+      const last = aRefs[endIdx];
+      parts.push({
+        partIndex: parts.length + 1,
+        totalParts: 0,
+        startSec: first.startSec,
+        endSec: last.startSec + last.durationSec,
+        durationSec: Math.max(0.5, last.startSec + last.durationSec - first.startSec),
+        vRange: null,
+        aRange: [first.start, last.end],
+        aBaseSec: first.startSec,
+        estimatedBytes: bytes + 65536,
+      });
+      i = endIdx + 1;
+    }
+    parts.forEach(p => { p.totalParts = parts.length; });
+    return parts;
+  }
+
+  const vRefs = vSidx.refs || [];
+  const aRefs = aSidx?.refs || [];
+  if (!vRefs.length) throw new Error('Video sidx has no segments');
+
+  const findAudioWindow = (startSec, endSec) => {
+    if (!aRefs.length) return { startIdx: 0, endIdx: -1, bytes: 0, baseSec: startSec, range: null };
+    let lo = 0;
+    while (lo + 1 < aRefs.length && aRefs[lo].startSec + aRefs[lo].durationSec <= startSec + 0.01) {
+      lo++;
+    }
+    let hi = lo;
+    let bytes = aRefs[lo].size;
+    while (hi + 1 < aRefs.length && aRefs[hi + 1].startSec < endSec - 0.01) {
+      hi++;
+      bytes += aRefs[hi].size;
+    }
+    return {
+      startIdx: lo,
+      endIdx: hi,
+      bytes,
+      baseSec: aRefs[lo].startSec,
+      range: [aRefs[lo].start, aRefs[hi].end],
+    };
+  };
+
+  let i = 0;
+  while (i < vRefs.length) {
+    const startIdx = i;
+    const partStartSec = vRefs[startIdx].startSec;
+    let vBytes = 0;
+    let endIdx = i;
+    let chosenAudio = findAudioWindow(partStartSec, vRefs[i].startSec + vRefs[i].durationSec);
+
+    for (let j = i; j < vRefs.length; j++) {
+      const candVBytes = vBytes + vRefs[j].size;
+      const candEndSec = vRefs[j].startSec + vRefs[j].durationSec;
+      const candAudio = findAudioWindow(partStartSec, candEndSec);
+      const overhead = 256 * 1024;
+      if (j > startIdx && candVBytes + candAudio.bytes + overhead > maxPartBytes) {
+        break;
+      }
+      vBytes = candVBytes;
+      endIdx = j;
+      chosenAudio = candAudio;
+    }
+
+    const firstV = vRefs[startIdx];
+    const lastV = vRefs[endIdx];
+    const partEndSec = lastV.startSec + lastV.durationSec;
+    parts.push({
+      partIndex: parts.length + 1,
+      totalParts: 0,
+      startSec: partStartSec,
+      endSec: partEndSec,
+      durationSec: Math.max(0.5, partEndSec - partStartSec),
+      vRange: [firstV.start, lastV.end],
+      aRange: chosenAudio.range,
+      aBaseSec: chosenAudio.baseSec,
+      estimatedBytes: vBytes + chosenAudio.bytes + 131072,
+    });
+    i = endIdx + 1;
+  }
+
+  parts.forEach(p => { p.totalParts = parts.length; });
+  return parts;
+}
+
+/**
+ * Mux one planned DASH sidx part into a standalone playable faststart MP4/M4A,
+ * trimming audio samples tightly to [part.startSec, part.endSec] for exact A/V sync.
+ */
+export function muxDashSidxPart(vInit, vFrag, aInit, aFrag, part, options = {}) {
+  const allTracks = [];
+  if (vInit && vFrag) {
+    const vTracks = parseFmp4Stream(vInit, vFrag);
+    allTracks.push(...vTracks);
+  }
+  if (aInit && aFrag) {
+    const aTracks = parseFmp4Stream(aInit, aFrag);
+    for (const at of aTracks) {
+      if (part && at.handlerType === 'soun' && at.timescale && vInit) {
+        const baseSec = Number(part.aBaseSec || 0);
+        const startSec = Number(part.startSec || 0);
+        const endSec = Number(part.endSec || 0);
+        const trimmed = [];
+        let ticks = 0;
+        for (const s of at.samples) {
+          const tSec = baseSec + ticks / at.timescale;
+          ticks += s.duration;
+          if (tSec + s.duration / at.timescale < startSec - 0.005) continue;
+          if (endSec > startSec && tSec > endSec + 0.025) break;
+          trimmed.push(s);
+        }
+        if (trimmed.length) at.samples = trimmed;
+      }
+      allTracks.push(at);
+    }
+  }
+  if (!allTracks.length) throw new Error('No tracks parsed from DASH sidx part');
+  const primary = allTracks.find(t => t.handlerType === 'vide') || allTracks[0];
+  const durationSec = primary.timescale
+    ? Math.max(1, Math.round(primary.samples.reduce((acc, s) => acc + s.duration, 0) / primary.timescale))
+    : Math.max(1, Math.round(part?.durationSec || 1));
+  return {
+    buffer: buildProgressiveMp4FromTracks(allTracks, options),
+    width: allTracks.find(t => t.handlerType === 'vide')?.width || 0,
+    height: allTracks.find(t => t.handlerType === 'vide')?.height || 0,
+    durationSec,
+  };
+}

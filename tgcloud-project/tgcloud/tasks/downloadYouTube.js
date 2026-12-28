@@ -1,6 +1,11 @@
 import { tasks } from 'sdk';
+import { sendCachedEntry } from '../lib/delivery.js';
 import {
+  deliverYouTubeCommunityPost,
   deliverYouTubeResolved,
+  extractResolvedPayload,
+  extractYouTubeCommunityPost,
+  getYouTubeMeta,
   handleYouTubeDownload,
   pollResolverJob,
   submitResolverJob,
@@ -11,22 +16,30 @@ import {
   escapeHtml,
   getCachedEntry,
   isTaskCancelled,
+  safeDeleteMessage,
   safeEditMessage,
   sendOrEditStatusError,
   tgCall,
 } from '../lib/extractors/common.js';
 
 /**
- * YouTube downloads run as a background task in short stages. Resolving
- * a stream through Cobalt alone measured about 2 s on the platform
- * (2026-12-28), close to the roughly 3 s wall timer, so resolve and
- * deliver are separate executions and a long video delivers one part
- * per execution, re-enqueueing the next part until the whole video has
- * arrived as replies in the chat. A failed stage re-enqueues itself
- * with a delay; after the last attempt the old in-handler path is the
- * fallback for small videos.
+ * YouTube downloads (videos, Shorts, Music, and Community Posts) run as staged
+ * background tasks so the ~3 s tgcloud wall timer never kills long downloads:
+ *   - Videos: resolve -> poll (if async) -> deliver (1 part per run, auto-replied in chat)
+ *     Fallback: `direct` InnerTube stage (also 1 part per run for long videos).
+ *   - Community Posts: postFetch -> postDeliver (album or 1 GIF per run).
  */
-const MAX_ATTEMPTS = 3;
+const MAX_ATTEMPTS = 2;
+const MAX_POLL_ATTEMPTS = 24;
+
+function mergeMeta(baseMeta, resolved) {
+  if (!baseMeta && !resolved?.title) return baseMeta || null;
+  return {
+    title: resolved?.title || baseMeta?.title || 'YouTube Video',
+    author: resolved?.author || baseMeta?.author || '',
+    lengthSeconds: Number(resolved?.lengthSeconds || baseMeta?.lengthSeconds || 0),
+  };
+}
 
 export async function runDownloadYouTube(input, enqueue = null) {
   const enqueueNext =
@@ -34,18 +47,24 @@ export async function runDownloadYouTube(input, enqueue = null) {
     ((next, options) => tasks.enqueue('downloadYouTube', next, options));
   const {
     chatId,
-    videoId,
+    videoId = null,
+    postId = null,
     quality = '720',
     replyToMsgId = null,
     statusMsgId = null,
     taskToken = null,
     stage = 'resolve',
     attempt = 0,
+    pollAttempt = 0,
     partIndex = 1,
+    itemIndex = 0,
+    sentFileIds = [],
+    extracted = null,
     resolved = null,
     meta = null,
+    directTried = false,
   } = input || {};
-  const url = `https://www.youtube.com/watch?v=${videoId}`;
+  const url = videoId ? `https://www.youtube.com/watch?v=${videoId}` : input?.url || '';
 
   const finish = async () => {
     if (taskToken) await cleanupDownloadTask(chatId, taskToken);
@@ -60,36 +79,174 @@ export async function runDownloadYouTube(input, enqueue = null) {
   }
 
   try {
+    // --- YOUTUBE COMMUNITY POSTS (PHOTOS & ANIMATED GIFS) ---
+    if (stage === 'postFetch') {
+      const postUrl = `https://www.youtube.com/post/${postId}`;
+      const cached = await getCachedEntry(postUrl, '').catch(() => null);
+      if (cached) {
+        if (statusMsgId) await safeDeleteMessage(chatId, statusMsgId);
+        await sendCachedEntry(chatId, cached, replyToMsgId);
+        await finish();
+        return { cached: true, postId };
+      }
+
+      const postData = await extractYouTubeCommunityPost(postId);
+      if (!postData) throw new Error('YouTube post not found');
+
+      if (!postData.items?.length && postData.embeddedVideoId) {
+        await enqueueNext({
+          chatId,
+          videoId: postData.embeddedVideoId,
+          quality: '720',
+          replyToMsgId,
+          statusMsgId,
+          taskToken,
+          stage: 'resolve',
+          attempt: 0,
+          partIndex: 1,
+        });
+        return { redirectedVideoId: postData.embeddedVideoId };
+      }
+
+      await enqueueNext({
+        ...input,
+        stage: 'postDeliver',
+        attempt: 0,
+        itemIndex: 0,
+        sentFileIds: [],
+        extracted: postData,
+      });
+      return { queued: 'postDeliver', items: postData.items?.length || 0, isGifPost: postData.isGifPost };
+    }
+
+    if (stage === 'postDeliver') {
+      const shouldCancel = taskToken ? () => isTaskCancelled(chatId, taskToken) : null;
+      const res = await deliverYouTubeCommunityPost({
+        chatId,
+        extracted,
+        itemIndex,
+        sentFileIds,
+        statusMsgId,
+        replyToMsgId,
+        shouldCancel,
+      });
+      if (!res.done && res.nextIndex < res.totalItems) {
+        if (statusMsgId) {
+          await safeEditMessage(
+            chatId,
+            statusMsgId,
+            `📥 <b>Sending GIF ${res.nextIndex + 1}/${res.totalItems}...</b>`,
+            cancelKeyboard(taskToken)
+          );
+        }
+        await enqueueNext({
+          ...input,
+          stage: 'postDeliver',
+          attempt: 0,
+          itemIndex: res.nextIndex,
+          sentFileIds: res.sentFileIds || [],
+        });
+        return { deliveredItem: itemIndex + 1, totalItems: res.totalItems };
+      }
+      await finish();
+      return { delivered: true, postId, totalItems: res.totalItems || 1 };
+    }
+
+    // --- YOUTUBE VIDEOS / SHORTS / MUSIC ---
     if (stage === 'resolve') {
       const cacheKey = partIndex > 1 ? `${quality}_p${partIndex}` : String(quality);
       const cached = await getCachedEntry(url, cacheKey).catch(() => null);
-      if (cached && partIndex === 1) {
-        const { sendCachedEntry } = await import('../lib/delivery.js');
+      if (cached) {
+        if (statusMsgId) await safeDeleteMessage(chatId, statusMsgId);
         await sendCachedEntry(chatId, cached, replyToMsgId);
         await finish();
         return { cached: true };
       }
-      const jobId = await submitResolverJob(videoId, quality);
+
+      // Check cached multi-part series (${quality}_p1, _p2, ...) on partIndex === 1
+      if (partIndex === 1) {
+        const cachedP1 = await getCachedEntry(url, `${quality}_p1`).catch(() => null);
+        if (cachedP1) {
+          if (statusMsgId) await safeDeleteMessage(chatId, statusMsgId);
+          await sendCachedEntry(chatId, cachedP1, replyToMsgId);
+          for (let k = 2; k <= 100; k++) {
+            const pk = await getCachedEntry(url, `${quality}_p${k}`).catch(() => null);
+            if (!pk) break;
+            await sendCachedEntry(chatId, pk, replyToMsgId);
+          }
+          await finish();
+          return { cached: true, multiPart: true };
+        }
+      }
+
+      const resolvedMeta = meta || (await getYouTubeMeta(videoId).catch(() => null));
+      const jobRes = await submitResolverJob(videoId, quality);
+
+      if (jobRes?.mode === 'sync' && jobRes.resolved) {
+        const nextMeta = mergeMeta(resolvedMeta, jobRes.resolved);
+        await enqueueNext({
+          ...input,
+          stage: 'deliver',
+          attempt: 0,
+          pollAttempt: 0,
+          resolved: jobRes.resolved,
+          meta: nextMeta,
+        });
+        return { queued: 'deliver', mode: 'sync' };
+      }
+
+      const jobId = typeof jobRes === 'string' ? jobRes : jobRes?.jobId;
+      if (!jobId) throw new Error('Resolver did not return a jobId');
+
       await enqueueNext(
-        { ...input, stage: 'poll', attempt: 0, jobId },
-        { delay: 5 }
+        {
+          ...input,
+          stage: 'poll',
+          attempt: 0,
+          pollAttempt: 0,
+          jobId,
+          meta: resolvedMeta,
+        },
+        { delay: 4 }
       );
       return { queued: 'poll', jobId };
     }
 
     if (stage === 'poll') {
       const job = await pollResolverJob(input.jobId);
-      if (job.status === 'pending') {
-        if (attempt + 1 < 90) {
+      const st = String(job.status || '').toLowerCase();
+
+      if (st === 'pending' || st === 'queued' || st === 'processing') {
+        if (pollAttempt + 1 < MAX_POLL_ATTEMPTS) {
+          const delay = pollAttempt < 6 ? 5 : 8;
           await enqueueNext(
-            { ...input, attempt: attempt + 1 },
-            { delay: 10 }
+            { ...input, pollAttempt: pollAttempt + 1, attempt: 0 },
+            { delay }
           );
-          return { pending: true, attempt: attempt + 1 };
+          return { pending: true, pollAttempt: pollAttempt + 1 };
         }
-        throw new Error('resolver timed out');
+        if (!directTried) {
+          await enqueueNext({
+            ...input,
+            stage: 'direct',
+            attempt: 0,
+            directTried: true,
+          });
+          return { fallback: 'direct', reason: 'resolver_timeout' };
+        }
+        throw new Error('Resolver timed out');
       }
-      if (job.status === 'failed') {
+
+      if (st === 'failed' || st === 'error') {
+        if (!directTried) {
+          await enqueueNext({
+            ...input,
+            stage: 'direct',
+            attempt: 0,
+            directTried: true,
+          });
+          return { fallback: 'direct', reason: job.detail || 'resolver_failed' };
+        }
         await sendOrEditStatusError(
           chatId,
           statusMsgId,
@@ -99,15 +256,68 @@ export async function runDownloadYouTube(input, enqueue = null) {
         await finish();
         return { failed: true, stage, detail: job.detail };
       }
+
+      const payload = extractResolvedPayload(job);
+      if (!payload || (!payload.streamUrl && !payload.videoUrl && !payload.audioUrl)) {
+        if (!directTried) {
+          await enqueueNext({
+            ...input,
+            stage: 'direct',
+            attempt: 0,
+            directTried: true,
+          });
+          return { fallback: 'direct', reason: 'empty_stream' };
+        }
+        throw new Error('Resolver returned no stream URL');
+      }
+
+      const nextMeta = mergeMeta(meta, payload);
       await enqueueNext({
         ...input,
         stage: 'deliver',
         attempt: 0,
-        resolved: { streamUrl: job.streamUrl, filename: job.filename },
+        resolved: payload,
+        meta: nextMeta,
       });
-      return { queued: 'deliver', filename: job.filename, rounds: job.rounds };
+      return { queued: 'deliver', filename: payload.filename, rounds: job.rounds };
     }
 
+    if (stage === 'direct') {
+      const sent = await handleYouTubeDownload(
+        chatId,
+        url,
+        quality,
+        statusMsgId,
+        replyToMsgId,
+        partIndex,
+        { taskToken }
+      );
+      const totalParts = Number(sent?.totalParts || 1);
+      if (partIndex < totalParts) {
+        const statusMsg = await tgCall('sendMessage', {
+          chat_id: chatId,
+          text: `⏳ <b>Sending Part ${partIndex + 1}/${totalParts}...</b>`,
+          parse_mode: 'HTML',
+          reply_markup: cancelKeyboard(taskToken),
+          ...(replyToMsgId
+            ? { reply_to_message_id: replyToMsgId, allow_sending_without_reply: true }
+            : {}),
+        }).catch(() => null);
+        await enqueueNext({
+          ...input,
+          stage: 'direct',
+          attempt: 0,
+          directTried: true,
+          partIndex: partIndex + 1,
+          statusMsgId: statusMsg?.message_id || null,
+        });
+        return { deliveredPart: partIndex, totalParts, via: 'direct' };
+      }
+      await finish();
+      return { delivered: true, totalParts, via: 'direct' };
+    }
+
+    // stage === 'deliver'
     const shouldCancel = taskToken
       ? () => isTaskCancelled(chatId, taskToken)
       : null;
@@ -127,7 +337,7 @@ export async function runDownloadYouTube(input, enqueue = null) {
     if (partIndex < totalParts) {
       const statusMsg = await tgCall('sendMessage', {
         chat_id: chatId,
-        text: `⏳ <b>Preparing Part ${partIndex + 1}/${totalParts}...</b>`,
+        text: `⏳ <b>Sending Part ${partIndex + 1}/${totalParts}...</b>`,
         parse_mode: 'HTML',
         reply_markup: cancelKeyboard(taskToken),
         ...(replyToMsgId
@@ -153,18 +363,35 @@ export async function runDownloadYouTube(input, enqueue = null) {
       await finish();
       return { cancelled: true };
     }
+
+    if (String(err?.message || '') === 'RESOLVER_DISABLED' && !directTried && videoId) {
+      await enqueueNext({
+        ...input,
+        stage: 'direct',
+        attempt: 0,
+        directTried: true,
+      });
+      return { fallback: 'direct', reason: 'resolver_disabled' };
+    }
+
     if (attempt + 1 < MAX_ATTEMPTS) {
       await enqueueNext(
         { ...input, attempt: attempt + 1 },
-        { delay: 5 * (attempt + 1) }
+        { delay: 4 * (attempt + 1) }
       );
       return { retry: attempt + 1, stage };
     }
-    if (stage === 'resolve' && partIndex === 1) {
-      await handleYouTubeDownload(chatId, url, quality, statusMsgId, replyToMsgId, 1);
-      await finish();
-      return { fallback: true };
+
+    if (videoId && stage !== 'direct' && stage !== 'postFetch' && stage !== 'postDeliver' && !directTried) {
+      await enqueueNext({
+        ...input,
+        stage: 'direct',
+        attempt: 0,
+        directTried: true,
+      });
+      return { fallback: 'direct', fromStage: stage };
     }
+
     await sendOrEditStatusError(
       chatId,
       statusMsgId,

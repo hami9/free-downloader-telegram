@@ -22,6 +22,8 @@ const TRACKING_QUERY_PARAMS = new Set([
   's',
   't',
   'si',
+  'is',
+  'drli',
   'feature',
   'pp',
   'ref',
@@ -167,6 +169,11 @@ export function normalizeMediaUrl(rawUrl) {
   }
   const cleanSearch = cleanedParams.length ? `?${cleanedParams.join('&')}` : '';
 
+  const ytPostId = extractYouTubePostId(trimmed);
+  if (ytPostId) {
+    return `https://www.youtube.com/post/${ytPostId}`;
+  }
+
   const ytId = extractYouTubeId(trimmed);
   if (ytId && /(?:youtube\.com|youtu\.be)$/i.test(lowerHost.replace(/^www\.|^m\.|^music\./, ''))) {
     return `https://www.youtube.com/watch?v=${ytId}`;
@@ -203,6 +210,9 @@ export function canonicalizeCacheUrl(rawUrl) {
   const slideSuffix = slideMatch ? slideMatch[1].toLowerCase() : '';
   const baseStr = slideSuffix ? trimmed.slice(0, -slideSuffix.length) : trimmed;
   const norm = normalizeMediaUrl(baseStr);
+
+  const ytPostId = extractYouTubePostId(norm);
+  if (ytPostId) return `https://www.youtube.com/post/${ytPostId}${slideSuffix}`;
 
   const ytId = extractYouTubeId(norm);
   if (ytId) return `https://www.youtube.com/watch?v=${ytId}${slideSuffix}`;
@@ -280,6 +290,14 @@ export function linkifyPlatformMentions(htmlText, platform = 'instagram') {
   });
 }
 
+export function extractYouTubePostId(url) {
+  if (!url) return null;
+  const m = String(url).match(
+    /youtube\.com\/(?:post\/([A-Za-z0-9_-]{10,})|(?:channel\/[^/\s<>"']+|@[^/\s<>"']+|c\/[^/\s<>"']+|user\/[^/\s<>"']+)\/community\?[^\s<>"']*\blb=([A-Za-z0-9_-]{10,}))/i
+  );
+  return m ? (m[1] || m[2]) : null;
+}
+
 export function extractYouTubeId(url) {
   if (!url) return null;
   const m = url.match(/(?:youtube\.com\/(?:watch\?(?:.*&)?v=|shorts\/|embed\/|v\/|live\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/);
@@ -288,6 +306,17 @@ export function extractYouTubeId(url) {
 
 export function extractSupportedMediaLink(text) {
   if (!text || typeof text !== 'string') return null;
+
+  const ytPost = text.match(
+    /https?:\/\/(?:www\.|m\.)?youtube\.com\/(?:post\/([A-Za-z0-9_-]{10,})|(?:channel\/[^/\s<>"']+|@[^/\s<>"']+|c\/[^/\s<>"']+|user\/[^/\s<>"']+)\/community\?[^\s<>"']*\blb=([A-Za-z0-9_-]{10,}))[^\s<>"']*/i
+  );
+  if (ytPost) {
+    return {
+      platform: 'youtube_post',
+      url: ytPost[0].replace(/[.,;:!?)>"']+$/, ''),
+      postId: ytPost[1] || ytPost[2],
+    };
+  }
 
   const yt = text.match(/https?:\/\/(?:www\.|m\.|music\.)?(?:youtube\.com\/(?:watch\?[^\s<>"']*v=|shorts\/|embed\/|v\/|live\/)|youtu\.be\/)([A-Za-z0-9_-]{11})[^\s<>"']*/i);
   if (yt) {
