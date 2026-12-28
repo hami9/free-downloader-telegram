@@ -15,6 +15,7 @@ export {
   escapeHtml,
   extractSupportedMediaLink,
   extractYouTubeId,
+  extractYouTubePostId,
   fetchWithRetry,
   formatDuration,
   getCachedEntry,

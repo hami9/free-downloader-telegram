@@ -1,0 +1,12 @@
+{
+  "rewrites": [
+    { "source": "/", "destination": "/api/health" },
+    { "source": "/jobs", "destination": "/api/resolve" },
+    { "source": "/stream", "destination": "/api/stream" }
+  ],
+  "functions": {
+    "api/*.js": {
+      "maxDuration": 30
+    }
+  }
+}

@@ -227,6 +227,7 @@ export async function sendLargeRemoteMp4Part({
   refId = null,
   knownTotalLength = 0,
   useQueryRange = false,
+  hidePartButtons = false,
 }) {
   const reqHeaders = normalizeHeaders(headers);
   let totalLength = knownTotalLength || 0;
@@ -358,12 +359,14 @@ export async function sendLargeRemoteMp4Part({
   const partHeader = `🎬 <b>Part ${targetIdx}/${parts.length}</b> (${partRangeLabel})`;
   const partCaption = fullCaption ? `${partHeader}\n\n${fullCaption}` : partHeader;
   const partCacheFormatId = ytSpec ? `${ytSpec.quality}_p${targetIdx}` : `p${targetIdx}`;
-  const replyMarkup = buildPartKeyboard({
-    totalParts: parts.length,
-    partIndex: targetIdx,
-    ytSpec,
-    refId: activeRefId,
-  });
+  const replyMarkup = hidePartButtons
+    ? undefined
+    : buildPartKeyboard({
+        totalParts: parts.length,
+        partIndex: targetIdx,
+        ytSpec,
+        refId: activeRefId,
+      });
 
   const sent = await sendBufferAsVideo(chatId, partBuffer, {
     caption: partCaption,
@@ -1067,6 +1070,20 @@ export async function sendCachedEntry(chatId, cached, replyToMsgId = null) {
         ...replyParams,
       }).catch(() => {});
     }
+    return;
+  }
+
+  if (cached.mediaType === 'animations') {
+    const items = JSON.parse(cached.fileId);
+    for (let i = 0; i < items.length; i++) {
+      await tgCall('sendAnimation', {
+        chat_id: chatId,
+        animation: items[i],
+        ...(i === 0 && shortCaption ? { caption: shortCaption, parse_mode: 'HTML' } : {}),
+        ...replyParams,
+      });
+    }
+    if (overflowText) await sendFullCaptionOverflow(chatId, overflowText, replyToMsgId);
     return;
   }
 

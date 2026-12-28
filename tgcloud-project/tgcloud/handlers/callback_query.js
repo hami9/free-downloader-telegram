@@ -11,9 +11,11 @@ import {
   claimUpdateLock,
   releaseUpdateLock,
   safeDeleteMessage,
+  safeEditMessage,
   safeEditMessageText,
   cancelKeyboard,
   createDownloadTask,
+  escapeHtml,
   shouldSendStatusMessage,
   tgCall,
 } from '../lib/media.js';
@@ -141,12 +143,16 @@ export default async function (query, ctx) {
     // resolves, then delivers one part per stage until complete.
     const showStatus = shouldSendStatusMessage(chatId);
     const taskToken = showStatus ? await createDownloadTask(chatId) : null;
+    const statusLabel =
+      quality === 'audio'
+        ? '⏳ <b>Fetching YouTube audio...</b>'
+        : `⏳ <b>Fetching YouTube ${escapeHtml(quality)}p...</b>`;
     let queueStatusMsgId = statusMsgId;
     if (isYtPart || !queueStatusMsgId) {
       const statusMsg = showStatus
         ? await tgCall('sendMessage', {
             chat_id: chatId,
-            text: '⏳ <b>Fetching YouTube media...</b>',
+            text: partIndex > 1 ? `⏳ <b>Fetching YouTube Part ${partIndex}...</b>` : statusLabel,
             parse_mode: 'HTML',
             reply_markup: cancelKeyboard(taskToken),
             reply_to_message_id: replyToMsgId,
@@ -154,6 +160,8 @@ export default async function (query, ctx) {
           }).catch(() => null)
         : null;
       queueStatusMsgId = statusMsg?.message_id || null;
+    } else if (queueStatusMsgId) {
+      await safeEditMessage(chatId, queueStatusMsgId, statusLabel, cancelKeyboard(taskToken));
     }
     await tasks.enqueue('downloadYouTube', {
       chatId,
