@@ -246,7 +246,15 @@ async function tryClient(c, videoId, quality, { visitorData, poToken, cookieStr 
   const audios = adaptive
     .filter(f => (f.mimeType || '').startsWith('audio/mp4'))
     .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-  const audio = audios[0] || null;
+  let audio = audios[0] || null;
+  if (quality !== 'audio' && video && audio) {
+    const vLen = Number(video.contentLength || 0);
+    const aLen = Number(audio.contentLength || 0);
+    if (vLen + aLen > 45 * 1024 * 1024) {
+      const lighter = audios.find(a => vLen + Number(a.contentLength || 0) <= 45 * 1024 * 1024);
+      if (lighter) audio = lighter;
+    }
+  }
 
   const baseMeta = {
     title: vd.title || '',
