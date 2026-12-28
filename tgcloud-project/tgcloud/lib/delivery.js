@@ -1073,6 +1073,20 @@ export async function sendCachedEntry(chatId, cached, replyToMsgId = null) {
     return;
   }
 
+  if (cached.mediaType === 'copy_msg') {
+    const ref = JSON.parse(cached.fileId);
+    const fromChatId = ref?.fromChatId;
+    const msgId = Number(ref?.messageId || 0);
+    if (!fromChatId || !msgId) throw new Error('Invalid copy_msg cache entry');
+    await tgCall('copyMessage', {
+      chat_id: chatId,
+      from_chat_id: fromChatId,
+      message_id: msgId,
+      ...replyParams,
+    });
+    return;
+  }
+
   if (cached.mediaType === 'animations') {
     const items = JSON.parse(cached.fileId);
     for (let i = 0; i < items.length; i++) {

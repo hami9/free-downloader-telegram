@@ -249,6 +249,104 @@ export async function getResolverConfig() {
   return { baseUrl, token };
 }
 
+export async function getMtprotoWorkerConfig() {
+  const [urlRow, tokenRow] = await Promise.all([
+    getCachedEntry('setting:yt_worker_url', 'config').catch(() => null),
+    getCachedEntry('setting:yt_worker_token', 'config').catch(() => null),
+  ]);
+  const rawBase = (urlRow?.fileId || '').trim();
+  const baseUrl =
+    !rawBase || rawBase.toLowerCase() === 'off'
+      ? ''
+      : rawBase.replace(/\/+$/, '');
+  const token = (tokenRow?.fileId || '').trim();
+  return { baseUrl, token };
+}
+
+export async function checkMtprotoWorkerHealth(customUrl = '') {
+  const cfg = await getMtprotoWorkerConfig();
+  const baseUrl = (customUrl || cfg.baseUrl || '').replace(/\/+$/, '');
+  if (!baseUrl) return { ok: false, reason: 'not_configured' };
+  try {
+    const res = await fetchWithTimeout(`${baseUrl}/health`, { headers: { Accept: 'application/json' } }, 5000);
+    const body = await readBodyBytes(res, 20000, 5000).catch(() => null);
+    const json = safeParseJsonBytes(body);
+    if (!res.ok || !json?.ok) return { ok: false, reason: `HTTP ${res.status}` };
+    return {
+      ok: true,
+      configured: Boolean(json.configured),
+      mtprotoReady: Boolean(json.mtprotoReady),
+      storageChannel: Boolean(json.storageChannel),
+      activeJobs: Number(json.activeJobs || 0),
+    };
+  } catch (err) {
+    return { ok: false, reason: String(err?.message || 'unreachable') };
+  }
+}
+
+export async function submitMtprotoWorkerJob({
+  chatId,
+  videoId,
+  quality,
+  replyToMsgId = null,
+  statusMsgId = null,
+  meta = null,
+}) {
+  const [{ baseUrl, token }, ytCookie] = await Promise.all([
+    getMtprotoWorkerConfig(),
+    getSavedYouTubeCookie(),
+  ]);
+  if (!baseUrl) return null;
+  const caption = meta ? buildCaption(meta, videoId) : '';
+  const res = await fetchWithTimeout(
+    `${baseUrl}/deliver`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { 'x-worker-token': token } : {}),
+        ...(ytCookie ? { 'x-yt-cookie': ytCookie } : {}),
+      },
+      body: JSON.stringify({
+        chatId,
+        videoId,
+        quality: String(quality),
+        replyToMsgId,
+        statusMsgId,
+        caption,
+        title: meta?.title || '',
+        author: meta?.author || '',
+        lengthSeconds: Number(meta?.lengthSeconds || 0),
+      }),
+    },
+    10000
+  );
+  const body = await readBodyBytes(res, 50000, 10000).catch(() => null);
+  const json = safeParseJsonBytes(body);
+  if (!res.ok || !json?.jobId) {
+    throw new Error(json?.error || `worker HTTP ${res.status}`);
+  }
+  return { jobId: json.jobId };
+}
+
+export async function pollMtprotoWorkerJob(jobId) {
+  const { baseUrl, token } = await getMtprotoWorkerConfig();
+  if (!baseUrl) throw new Error('WORKER_DISABLED');
+  const res = await fetchWithTimeout(
+    `${baseUrl}/jobs/${encodeURIComponent(jobId)}`,
+    {
+      headers: token ? { 'x-worker-token': token } : {},
+    },
+    8000
+  );
+  const body = await readBodyBytes(res, 50000, 8000).catch(() => null);
+  const json = safeParseJsonBytes(body);
+  if (!res.ok || !json?.status) {
+    throw new Error(json?.error || `worker HTTP ${res.status}`);
+  }
+  return json;
+}
+
 function buildResolverHeaders(token, extra = {}) {
   return {
     ...extra,

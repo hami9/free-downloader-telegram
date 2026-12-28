@@ -5,10 +5,13 @@ import {
   deliverYouTubeResolved,
   extractResolvedPayload,
   extractYouTubeCommunityPost,
+  getMtprotoWorkerConfig,
   getYouTubeMeta,
   handleYouTubeDownload,
+  pollMtprotoWorkerJob,
   pollResolverJob,
   resolveDirectYouTube,
+  submitMtprotoWorkerJob,
   submitResolverJob,
 } from '../lib/extractors/youtube.js';
 import {
@@ -16,9 +19,11 @@ import {
   cleanupDownloadTask,
   escapeHtml,
   getCachedEntry,
+  invalidateCacheEntry,
   isTaskCancelled,
   safeDeleteMessage,
   safeEditMessage,
+  saveCache,
   sendOrEditStatusError,
   tgCall,
 } from '../lib/extractors/common.js';
@@ -27,11 +32,16 @@ import {
  * YouTube downloads (videos, Shorts, Music, and Community Posts) run as staged
  * background tasks so the ~3 s tgcloud wall timer never kills long downloads:
  *   - Videos: resolve -> poll (if async) -> deliver (1 part per run, auto-replied in chat)
+ *     For > 42 MB..1.95 GB videos when Railway MTProto worker is configured:
+ *     deliver -> workerPoll -> single-file MTProto upload + copy_msg cache (falls back to sidx parts on error).
  *     Fallback: `direct` InnerTube stage (also 1 part per run for long videos).
  *   - Community Posts: postFetch -> postDeliver (album or 1 GIF per run).
  */
 const MAX_ATTEMPTS = 2;
 const MAX_POLL_ATTEMPTS = 24;
+const MAX_WORKER_POLLS = 60;
+const WORKER_MIN_BYTES = 42 * 1024 * 1024;
+const WORKER_MAX_BYTES = 1950 * 1024 * 1024;
 
 function mergeMeta(baseMeta, resolved) {
   if (!baseMeta && !resolved?.title) return baseMeta || null;
@@ -64,6 +74,8 @@ export async function runDownloadYouTube(input, enqueue = null) {
     resolved = null,
     meta = null,
     directTried = false,
+    workerTried = false,
+    workerJobId = null,
   } = input || {};
   const url = videoId ? `https://www.youtube.com/watch?v=${videoId}` : input?.url || '';
 
@@ -158,10 +170,18 @@ export async function runDownloadYouTube(input, enqueue = null) {
       const cacheKey = partIndex > 1 ? `${quality}_p${partIndex}` : String(quality);
       const cached = await getCachedEntry(url, cacheKey).catch(() => null);
       if (cached) {
-        if (statusMsgId) await safeDeleteMessage(chatId, statusMsgId);
-        await sendCachedEntry(chatId, cached, replyToMsgId);
-        await finish();
-        return { cached: true };
+        try {
+          await sendCachedEntry(chatId, cached, replyToMsgId);
+          if (statusMsgId) await safeDeleteMessage(chatId, statusMsgId);
+          await finish();
+          return { cached: true };
+        } catch (cacheErr) {
+          if (cached.mediaType === 'copy_msg') {
+            await invalidateCacheEntry(url, cacheKey).catch(() => {});
+          } else {
+            throw cacheErr;
+          }
+        }
       }
 
       // Check cached multi-part series (${quality}_p1, _p2, ...) on partIndex === 1
@@ -300,6 +320,59 @@ export async function runDownloadYouTube(input, enqueue = null) {
       return { queued: 'deliver', filename: payload.filename, rounds: job.rounds };
     }
 
+    if (stage === 'workerPoll') {
+      let job;
+      try {
+        job = await pollMtprotoWorkerJob(workerJobId);
+      } catch {
+        job = { status: 'failed', detail: 'worker_unreachable' };
+      }
+      const st = String(job?.status || '').toLowerCase();
+      if (st === 'queued' || st === 'downloading' || st === 'muxing' || st === 'uploading') {
+        if (pollAttempt + 1 < MAX_WORKER_POLLS) {
+          const delay = pollAttempt < 6 ? 5 : 8;
+          await enqueueNext(
+            { ...input, pollAttempt: pollAttempt + 1, attempt: 0 },
+            { delay }
+          );
+          return { pending: true, workerStatus: st, pollAttempt: pollAttempt + 1 };
+        }
+        // Timed out waiting on worker -> fall back to tgcloud multi-part delivery
+        await enqueueNext({
+          ...input,
+          stage: 'deliver',
+          attempt: 0,
+          pollAttempt: 0,
+          workerTried: true,
+        });
+        return { fallback: 'deliver', reason: 'worker_timeout' };
+      }
+
+      if (st === 'done') {
+        if (job.fromChatId && job.messageId) {
+          await saveCache(
+            url,
+            String(quality),
+            JSON.stringify({ fromChatId: job.fromChatId, messageId: job.messageId }),
+            'copy_msg',
+            ''
+          ).catch(() => {});
+        }
+        await finish();
+        return { delivered: true, via: 'mtproto_worker', fileSize: job.fileSize || 0 };
+      }
+
+      // Worker failed (e.g. YouTube blocked Railway IP or >1.95 GB) -> seamlessly fall back to tgcloud multi-part!
+      await enqueueNext({
+        ...input,
+        stage: 'deliver',
+        attempt: 0,
+        pollAttempt: 0,
+        workerTried: true,
+      });
+      return { fallback: 'deliver', reason: job?.detail || 'worker_failed' };
+    }
+
     if (stage === 'direct') {
       const sent = await handleYouTubeDownload(
         chatId,
@@ -336,6 +409,45 @@ export async function runDownloadYouTube(input, enqueue = null) {
     }
 
     // stage === 'deliver'
+    // Route > 42 MB..1.95 GB single-file deliveries through Railway MTProto worker if configured!
+    if (partIndex === 1 && !workerTried && videoId) {
+      const estBytes =
+        quality === 'audio'
+          ? Number(resolved?.audioBytes || 0)
+          : Number(resolved?.videoBytes || 0) + Number(resolved?.audioBytes || 0);
+      if (estBytes > WORKER_MIN_BYTES && estBytes <= WORKER_MAX_BYTES) {
+        const workerCfg = await getMtprotoWorkerConfig().catch(() => ({ baseUrl: '' }));
+        if (workerCfg.baseUrl) {
+          try {
+            const dispatched = await submitMtprotoWorkerJob({
+              chatId,
+              videoId,
+              quality,
+              replyToMsgId,
+              statusMsgId,
+              meta: mergeMeta(meta, resolved),
+            });
+            if (dispatched?.jobId) {
+              await enqueueNext(
+                {
+                  ...input,
+                  stage: 'workerPoll',
+                  attempt: 0,
+                  pollAttempt: 0,
+                  workerTried: true,
+                  workerJobId: dispatched.jobId,
+                },
+                { delay: 5 }
+              );
+              return { queued: 'workerPoll', workerJobId: dispatched.jobId };
+            }
+          } catch {
+            // Worker unavailable or sleeping too long -> fall through smoothly to tgcloud sidx multi-part!
+          }
+        }
+      }
+    }
+
     const shouldCancel = taskToken
       ? () => isTaskCancelled(chatId, taskToken)
       : null;
