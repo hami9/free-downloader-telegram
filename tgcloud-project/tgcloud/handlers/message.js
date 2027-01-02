@@ -25,13 +25,11 @@ import {
 import { checkMtprotoWorkerHealth } from '../lib/extractors/youtube.js';
 
 const BOT_ID = 9028623823;
-const BOT_VERSION = '0.0.24';
+const BOT_VERSION = '0.0.25';
 const LAST_UPDATE =
-  '🎬 <b>New Update</b>\n' +
-  '- <b>YouTube:</b> Pick 1080p, 720p, 480p, 360p, or audio.\n' +
-  '- <b>YouTube Shorts:</b> Downloaded directly in high quality.\n' +
-  '- <b>YouTube Music:</b> Send a link and get the song as audio.\n' +
-  '- <b>Long videos:</b> All parts arrive in the chat automatically.\n' +
+  '🐙 <b>GitHub Downloader Added!</b>\n' +
+  '- <b>GitHub:</b> Repos & branches (.zip), folders (.zip), single/LFS files, Releases & Gists.\n' +
+  '- <b>YouTube:</b> 1080p, 720p, 480p, 360p, Shorts, Music, Posts & auto-split.\n' +
   '- Busy downloads wait in line and retry automatically.';
 const FUN_REPLIES = ['ehen', 'hehe', 'fufu', 'meow', 'nuh uh', 'hentai'];
 
@@ -81,7 +79,7 @@ export default async function (message, ctx) {
         chat_id: chatId,
         text: (
           `👋 <b>Free Downloads Bot</b>\n\n` +
-          `Send any link from <b>YouTube, Instagram, TikTok, X, or Pinterest</b> to download media automatically!\n\n` +
+          `Send any link from <b>YouTube, Instagram, TikTok, X, Pinterest, or GitHub</b> to download automatically!\n\n` +
           `⚙️ <b>Fun Reply Settings:</b>\n` +
           `• <code>/funoff</code> — Turn off fun replies completely\n` +
           `• <code>/funon</code> — Turn on fun replies`
@@ -101,7 +99,8 @@ export default async function (message, ctx) {
         `• <b>Instagram</b> (Reels, Posts & Full Carousels/Albums)\n` +
         `• <b>TikTok</b> (Videos & Photo Slideshows, No watermark)\n` +
         `• <b>X / Twitter</b> (Videos, Photos & Multi-Slide Albums)\n` +
-        `• <b>Pinterest</b> (Videos, Story Pins & Images)\n\n` +
+        `• <b>Pinterest</b> (Videos, Story Pins & Images)\n` +
+        `• <b>GitHub</b> (Repo & Folder .zip, Files, Releases & Gists)\n\n` +
         `📥 <i>Just send the link to download with full caption!</i>`
       ),
       parse_mode: 'HTML',
@@ -113,7 +112,7 @@ export default async function (message, ctx) {
       chat_id: chatId,
       text: (
         `📥 <b>Free Downloads Bot</b>\n` +
-        `Send a link from <b>YouTube, Instagram, TikTok, X, or Pinterest</b> and get the media right here.\n\n` +
+        `Send a link from <b>YouTube, Instagram, TikTok, X, Pinterest, or GitHub</b> and get the media or source right here.\n\n` +
         `🔖 <b>Version:</b> v${BOT_VERSION}\n\n` +
         `🆕 <b>Last update:</b>\n${LAST_UPDATE}\n\n` +
         `👨‍💻 <b>Creator:</b> @ham1235i\n` +
@@ -370,6 +369,44 @@ export default async function (message, ctx) {
     });
   }
 
+  // Private admin command: /ghtoken <token|status|clear> (optional GitHub PAT for private repos / higher rate limit)
+  if (!isGroup && /^\/ghtoken(?:@free_downloads_bot)?(?:\s|$)/i.test(text)) {
+    const adminRow = await getCachedEntry('setting:admin_id', 'config').catch(() => null);
+    const callerId = String(message.from?.id || chatId);
+    if (callerId !== '5894069228' && (!adminRow?.fileId || callerId !== String(adminRow.fileId))) {
+      return await tgCall('sendMessage', { chat_id: chatId, text: '⛔ This command is restricted to the bot admin.' });
+    }
+    const arg = text.replace(/^\/ghtoken(?:@free_downloads_bot)?\s*/i, '').trim();
+    if (!arg || /^status$/i.test(arg)) {
+      const current = await getCachedEntry('setting:gh_token', 'config').catch(() => null);
+      return await tgCall('sendMessage', {
+        chat_id: chatId,
+        text: current?.fileId
+          ? '✅ GitHub token is saved (5000 req/hr & private repos enabled).'
+          : 'ℹ️ No GitHub token set (public repos/files work without a token).\nSend <code>/ghtoken &lt;token&gt;</code> if needed.',
+        parse_mode: 'HTML',
+      });
+    }
+    if (/^clear$/i.test(arg)) {
+      await invalidateCacheEntry('setting:gh_token', 'config');
+      return await tgCall('sendMessage', { chat_id: chatId, text: '🗑 GitHub token removed.' });
+    }
+    let cleanedTok = arg;
+    while (
+      (cleanedTok.startsWith('<') && cleanedTok.endsWith('>')) ||
+      (cleanedTok.startsWith('"') && cleanedTok.endsWith('"')) ||
+      (cleanedTok.startsWith("'") && cleanedTok.endsWith("'"))
+    ) {
+      cleanedTok = cleanedTok.slice(1, -1).trim();
+    }
+    if (!cleanedTok || cleanedTok.length < 10) {
+      return await tgCall('sendMessage', { chat_id: chatId, text: '❌ Invalid GitHub token.' });
+    }
+    await saveCache('setting:gh_token', 'config', cleanedTok, 'setting', '');
+    await safeDeleteMessage(chatId, message.message_id);
+    return await tgCall('sendMessage', { chat_id: chatId, text: '✅ GitHub token saved (your message was deleted for safety).' });
+  }
+
   // Handle /fun, /funoff, /funon commands to toggle or disable fun replies in groups/chats
   const funCmdMatch = lowerText.match(/^\/(fun|funoff|funon)(?:@free_downloads_bot)?(?:\s+(on|off))?$/);
   if (funCmdMatch) {
@@ -425,7 +462,7 @@ export default async function (message, ctx) {
     if (hasAnyUrl) {
       return await tgCall('sendMessage', {
         chat_id: chatId,
-        text: '⚠️ This platform is currently not supported.\nSupported platforms: YouTube, Instagram, TikTok, X, Pinterest.',
+        text: '⚠️ This platform is currently not supported.\nSupported platforms: YouTube, Instagram, TikTok, X, Pinterest, GitHub.',
         reply_to_message_id: message.message_id,
         allow_sending_without_reply: true,
       });
@@ -433,7 +470,7 @@ export default async function (message, ctx) {
 
     return await tgCall('sendMessage', {
       chat_id: chatId,
-      text: '⚠️ Please send a valid link from YouTube, Instagram, TikTok, X, or Pinterest.',
+      text: '⚠️ Please send a valid link from YouTube, Instagram, TikTok, X, Pinterest, or GitHub.',
       reply_to_message_id: message.message_id,
       allow_sending_without_reply: true,
     });
@@ -560,6 +597,31 @@ export default async function (message, ctx) {
           statusMsgId: statusMsg?.message_id || null,
           taskToken,
           stage: 'fetch',
+          attempt: 0,
+        });
+        return;
+      }
+      if (platform === 'github') {
+        const showStatus = shouldSendStatusMessage(chatId);
+        const taskToken = showStatus ? await createDownloadTask(chatId) : null;
+        const statusMsg = showStatus
+          ? await tgCall('sendMessage', {
+              chat_id: chatId,
+              text: '⏳ <b>Fetching from GitHub...</b>',
+              parse_mode: 'HTML',
+              reply_markup: cancelKeyboard(taskToken),
+              reply_to_message_id: targetMsgId,
+              allow_sending_without_reply: true,
+            }).catch(() => null)
+          : null;
+        await tasks.enqueue('downloadGitHub', {
+          chatId,
+          url,
+          cacheFormatId: '',
+          replyToMsgId: targetMsgId,
+          statusMsgId: statusMsg?.message_id || null,
+          taskToken,
+          stage: 'resolve',
           attempt: 0,
         });
         return;

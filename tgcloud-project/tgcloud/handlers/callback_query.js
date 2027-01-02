@@ -8,6 +8,7 @@ import {
   sendCachedEntry,
   runWithSingleflight,
   getCachedEntry,
+  resolveMediaRef,
   claimUpdateLock,
   releaseUpdateLock,
   safeDeleteMessage,
@@ -55,8 +56,9 @@ export default async function (query, ctx) {
   const isMediaPart = data.startsWith('mp|');
   const isOrigPhoto = data.startsWith('orig|');
   const isPostAudio = data.startsWith('aud|');
+  const isGitHubPick = data.startsWith('gh|');
 
-  if ((!isYtQuality && !isYtPart && !isMediaPart && !isOrigPhoto && !isPostAudio) || !chatId) {
+  if ((!isYtQuality && !isYtPart && !isMediaPart && !isOrigPhoto && !isPostAudio && !isGitHubPick) || !chatId) {
     try {
       await api.answerCallbackQuery({ callback_query_id: query.id });
     } catch (e) {}
@@ -72,7 +74,7 @@ export default async function (query, ctx) {
   }
 
   // 3. Prevent concurrent double-tap of the same button on the same message
-  const lockSuffix = isYtPart || isMediaPart || isOrigPhoto || isPostAudio ? data : messageId;
+  const lockSuffix = isYtPart || isMediaPart || isOrigPhoto || isPostAudio || isGitHubPick ? data : messageId;
   const activeMsgLock = lockSuffix ? `ytdl_${lockSuffix}` : null;
   if (activeMsgLock) {
     const msgAcquired = await claimUpdateLock(chatId, activeMsgLock, 300);
@@ -92,6 +94,84 @@ export default async function (query, ctx) {
   } catch (e) {}
 
   try {
+    if (isGitHubPick) {
+      const [, kind, refId, idxStr] = data.split('|');
+      const ref = await resolveMediaRef(refId);
+      if (!ref) {
+        await tgCall('sendMessage', {
+          chat_id: chatId,
+          text: '⚠️ GitHub link expired. Please re-send the URL.',
+          ...(replyToMsgId ? { reply_to_message_id: replyToMsgId, allow_sending_without_reply: true } : {}),
+        });
+        return;
+      }
+
+      let payload;
+      let targetUrl;
+      if (kind === 'a') {
+        const asset = ref.assets?.[Number(idxStr) || 0];
+        if (!asset?.url) return;
+        targetUrl = asset.url;
+        payload = {
+          deliverKind: 'file',
+          url: asset.url,
+          filename: asset.name,
+          mimeType: asset.contentType || 'application/octet-stream',
+          caption: `🏷 <b><a href="${ref.htmlUrl}">${escapeHtml(ref.owner)}/${escapeHtml(ref.repo)} (${escapeHtml(ref.tag)})</a></b>\n📎 <code>${escapeHtml(asset.name)}</code>`,
+        };
+      } else if (kind === 'p') {
+        targetUrl = ref.patchUrl;
+        const shortSha = String(ref.sha || '').slice(0, 7);
+        payload = {
+          deliverKind: 'file',
+          url: ref.patchUrl,
+          filename: `${ref.repo}-${shortSha}.patch`,
+          mimeType: 'text/plain',
+          caption: `📄 <b><a href="${ref.htmlUrl}">${escapeHtml(ref.owner)}/${escapeHtml(ref.repo)} @ ${shortSha}</a></b>`,
+        };
+      } else {
+        targetUrl = ref.zipUrl;
+        const refLabel = ref.tag || String(ref.sha || '').slice(0, 7) || 'source';
+        payload = {
+          deliverKind: 'archive',
+          archiveUrls: [ref.zipUrl],
+          filename: `${ref.repo}-${refLabel}.zip`,
+          caption: `📦 <b><a href="${ref.htmlUrl}">${escapeHtml(ref.owner)}/${escapeHtml(ref.repo)} (${escapeHtml(refLabel)})</a></b>`,
+        };
+      }
+
+      const cached = await getCachedEntry(targetUrl, '').catch(() => null);
+      if (cached) {
+        return await sendCachedEntry(chatId, cached, replyToMsgId);
+      }
+
+      const showStatus = shouldSendStatusMessage(chatId);
+      const taskToken = showStatus ? await createDownloadTask(chatId) : null;
+      const statusMsg = showStatus
+        ? await tgCall('sendMessage', {
+            chat_id: chatId,
+            text: `⏳ <b>Fetching <code>${escapeHtml(payload.filename)}</code>...</b>`,
+            parse_mode: 'HTML',
+            reply_markup: cancelKeyboard(taskToken),
+            reply_to_message_id: replyToMsgId,
+            allow_sending_without_reply: true,
+          }).catch(() => null)
+        : null;
+
+      await tasks.enqueue('downloadGitHub', {
+        chatId,
+        url: targetUrl,
+        cacheFormatId: '',
+        replyToMsgId,
+        statusMsgId: statusMsg?.message_id || null,
+        taskToken,
+        stage: 'deliver',
+        attempt: 0,
+        payload,
+      });
+      return;
+    }
+
     if (isOrigPhoto) {
       const [, target, refId] = data.split('|');
       await handleOriginalFileCallback({ chatId, target, refId, replyToMsgId });

@@ -198,6 +198,19 @@ export function normalizeMediaUrl(rawUrl) {
     if (pin) return `https://www.pinterest.com/pin/${pin[1]}/`;
   }
 
+  if (/^(?:www\.)?github\.com$/i.test(lowerHost)) {
+    let cleanPath = parts.pathname.replace(/\/+$/, '');
+    if (cleanPath.endsWith('.git') && cleanPath.split('/').length === 3) {
+      cleanPath = cleanPath.slice(0, -4);
+    }
+    return `https://github.com${cleanPath || '/'}`;
+  }
+
+  if (/^(?:raw|gist|codeload)\.github(?:usercontent)?\.com$/i.test(lowerHost)) {
+    const cleanPath = parts.pathname.replace(/\/+$/, '');
+    return `${parts.origin.toLowerCase()}${cleanPath || '/'}`;
+  }
+
   return `${parts.origin}${parts.pathname}${cleanSearch}`;
 }
 
@@ -280,6 +293,8 @@ export function linkifyPlatformMentions(htmlText, platform = 'instagram') {
         return `https://www.youtube.com/@${uname}`;
       case 'pinterest':
         return `https://www.pinterest.com/${uname}/`;
+      case 'github':
+        return `https://github.com/${uname}`;
       case 'instagram':
       default:
         return `https://www.instagram.com/${uname}/`;
@@ -302,6 +317,41 @@ export function extractYouTubeId(url) {
   if (!url) return null;
   const m = url.match(/(?:youtube\.com\/(?:watch\?(?:.*&)?v=|shorts\/|embed\/|v\/|live\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/);
   return m ? m[1] : null;
+}
+
+const GITHUB_RESERVED_OWNERS = new Set([
+  'about', 'apps', 'collections', 'codespaces', 'customer-stories', 'enterprise', 'events',
+  'explore', 'features', 'issues', 'login', 'logout', 'marketplace', 'new', 'notifications',
+  'organizations', 'orgs', 'pricing', 'pulls', 'search', 'security', 'sessions', 'settings',
+  'signup', 'site', 'sponsors', 'topics', 'trending', 'users', 'watching',
+]);
+
+export function extractGitHubUrl(text) {
+  if (!text || typeof text !== 'string') return null;
+  const m = text.match(
+    /https?:\/\/(?:(?:www\.)?github\.com|(?:raw|gist|codeload)\.github(?:usercontent)?\.com)\/[^\s<>"']+/i
+  );
+  if (!m) return null;
+  const cleanUrl = m[0].replace(/[.,;:!?)>"']+$/, '');
+  const parts = parseUrlParts(cleanUrl);
+  if (!parts) return null;
+  const host = parts.host.toLowerCase();
+  const segs = parts.pathname.split('/').filter(Boolean);
+
+  if (host === 'raw.githubusercontent.com' || host === 'gist.githubusercontent.com') {
+    return segs.length >= 4 ? cleanUrl : null;
+  }
+  if (host === 'codeload.github.com') {
+    return segs.length >= 4 ? cleanUrl : null;
+  }
+  if (host === 'gist.github.com') {
+    if (segs.length >= 2 && /^[a-f0-9]{16,}$/i.test(segs[1])) return cleanUrl;
+    if (segs.length === 1 && /^[a-f0-9]{16,}$/i.test(segs[0])) return cleanUrl;
+    return null;
+  }
+  if (segs.length < 2) return null;
+  if (GITHUB_RESERVED_OWNERS.has(segs[0].toLowerCase())) return null;
+  return cleanUrl;
 }
 
 export function extractSupportedMediaLink(text) {
@@ -341,6 +391,11 @@ export function extractSupportedMediaLink(text) {
   const pin = text.match(/https?:\/\/(?:[a-zA-Z0-9-]+\.)?pinterest\.[a-z.]+\/pin\/[0-9]+[^\s<>"']*|https?:\/\/pin\.it\/[A-Za-z0-9]+[^\s<>"']*/i);
   if (pin) {
     return { platform: 'pinterest', url: pin[0].replace(/[.,;:!?)>"']+$/, '') };
+  }
+
+  const gh = extractGitHubUrl(text);
+  if (gh) {
+    return { platform: 'github', url: gh };
   }
 
   return null;

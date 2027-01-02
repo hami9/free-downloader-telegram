@@ -13,6 +13,7 @@ export {
   createDownloadTask,
   decodeHtmlEntities,
   escapeHtml,
+  extractGitHubUrl,
   extractSupportedMediaLink,
   extractYouTubeId,
   extractYouTubePostId,
@@ -46,6 +47,7 @@ export {
   handleMediaPartCallback,
   handleOriginalFileCallback,
   sendBufferAsAudio,
+  sendBufferAsDocument,
   sendBufferAsVideo,
   sendCachedEntry,
   sendLargeRemoteMp4Part,
@@ -56,6 +58,7 @@ export { handleTikTok } from './extractors/tiktok.js';
 export { handleTwitter, handleX } from './extractors/twitter.js';
 export { handleInstagram, normalizeIgCookie, verifyInstagramCookie } from './extractors/instagram.js';
 export { handlePinterest } from './extractors/pinterest.js';
+export { parseGitHubUrl, resolveGitHubTaskPayload, deliverGitHubTaskPayload } from './extractors/github.js';
 export { handleYouTubeDownload, inspectYouTubeVideo } from './extractors/youtube.js';
 import { handleYouTubeDownload as _yt } from './extractors/youtube.js';
 export const handleCobalt = _yt;

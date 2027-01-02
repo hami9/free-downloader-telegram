@@ -183,6 +183,62 @@ export async function sendBufferAsAudio(chatId, buffer, options = {}) {
   return sent;
 }
 
+export async function sendBufferAsDocument(chatId, buffer, options = {}) {
+  const {
+    caption = '',
+    replyToMsgId = null,
+    filename = 'file.bin',
+    mimeType = 'application/octet-stream',
+    replyMarkup = undefined,
+    cacheUrl = null,
+    cacheFormatId = '',
+    cacheCaption = null,
+    skipOverflow = false,
+  } = options;
+
+  const { shortCaption, overflowText } = splitCaption(caption);
+  const replyParams = replyToMsgId ? { reply_to_message_id: replyToMsgId, allow_sending_without_reply: true } : {};
+  const extraMeta = replyMarkup ? { reply_markup: replyMarkup } : {};
+
+  let sent;
+  try {
+    sent = await tgCall(() =>
+      api.sendDocument({
+        chat_id: chatId,
+        document: new InputFile(buffer, filename, { type: mimeType }),
+        disable_content_type_detection: true,
+        ...(shortCaption ? { caption: shortCaption, parse_mode: 'HTML' } : {}),
+        ...extraMeta,
+        ...replyParams,
+      })
+    );
+  } catch (err) {
+    if ((err?.description || '').toLowerCase().includes('parse entities')) {
+      sent = await tgCall(() =>
+        api.sendDocument({
+          chat_id: chatId,
+          document: new InputFile(buffer, filename, { type: mimeType }),
+          disable_content_type_detection: true,
+          ...(shortCaption ? { caption: shortCaption.replace(/<\/?[^>]+>/g, '') } : {}),
+          ...extraMeta,
+          ...replyParams,
+        })
+      );
+    } else {
+      throw err;
+    }
+  }
+
+  const fileId = sent?.document?.file_id || sent?.audio?.file_id || sent?.video?.file_id || null;
+  if (fileId && cacheUrl) {
+    await saveCache(cacheUrl, cacheFormatId, fileId, 'document', cacheCaption ?? caption);
+  }
+  if (!skipOverflow && overflowText) {
+    await sendFullCaptionOverflow(chatId, overflowText, replyToMsgId);
+  }
+  return sent;
+}
+
 export function buildPartKeyboard({ totalParts, partIndex, ytSpec = null, refId = null, isAudio = false }) {
   if (!totalParts || totalParts <= 1) return undefined;
   const makeCb = k =>
