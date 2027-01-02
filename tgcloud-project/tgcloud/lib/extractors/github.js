@@ -393,6 +393,43 @@ function buildRepoCaption(repoInfo, extraLine = '') {
   return `📦 <b><a href="${url}">${escapeHtml(title)}</a></b>${metaLine}${extra}${desc}`;
 }
 
+function parseEmbeddedRouteFromHtml(html) {
+  const re = /<script[^>]*type="application\/json"[^>]*>([\s\S]*?)<\/script>/gi;
+  let route = null;
+  let sidebarAbout = null;
+  let m;
+  while ((m = re.exec(html)) !== null) {
+    const raw = m[1];
+    if (!raw || (!raw.includes('codeViewTreeRoute') && !raw.includes('codeViewRepoRoute'))) continue;
+    try {
+      const j = JSON.parse(raw);
+      const p = j?.payload || {};
+      route = p.codeViewTreeRoute || p.codeViewRepoRoute || route;
+      if (p.sidebarAbout) sidebarAbout = p.sidebarAbout;
+      if (route) break;
+    } catch {}
+  }
+  return { route, sidebarAbout };
+}
+
+/** Extract codeViewTreeRoute or codeViewRepoRoute items from a GitHub HTML page without consuming API quota. */
+function parseCodeViewTreeFromHtml(html) {
+  return parseEmbeddedRouteFromHtml(html).route;
+}
+
+function normalizeDirItems(items) {
+  return [...(items || [])]
+    .filter(it => it && (it.contentType === 'directory' || it.contentType === 'file' || it.type === 'dir' || it.type === 'file'))
+    .map(it => ({
+      name: String(it.name || it.path?.split('/').pop() || ''),
+      path: String(it.path || ''),
+      isDir: it.contentType === 'directory' || it.type === 'dir',
+      size: Number(it.size || 0),
+    }))
+    .filter(it => it.name && it.path)
+    .sort((a, b) => (a.isDir === b.isDir ? a.name.localeCompare(b.name) : a.isDir ? -1 : 1));
+}
+
 async function fetchRepoMetadata(owner, repo, token = '') {
   try {
     const data = await fetchGitHubJson(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, token);
@@ -407,29 +444,37 @@ async function fetchRepoMetadata(owner, repo, token = '') {
       description: data.description || '',
       sizeKb: Number(data.size || 0),
       private: Boolean(data.private),
+      rootItems: null,
     };
   } catch (err) {
     if (err?.status === 404) {
       throw new Error(`Repository ${owner}/${repo} not found`);
     }
-    // Rate-limit fallback: scrape default branch & meta tags from GitHub HTML page
+    // Rate-limit fallback: scrape branch, stars, description & root tree items from GitHub HTML page
     try {
       const html = await fetchGitHubText(`https://github.com/${owner}/${repo}`);
+      const { route, sidebarAbout } = parseEmbeddedRouteFromHtml(html);
       const branchMatch =
-        html.match(/"defaultBranch":"([^"]+)"/) ||
-        html.match(/\/tree\/([^/"'<>\s]+)"/);
+        route?.refInfo?.name ||
+        html.match(/"defaultBranch":"([^"]+)"/)?.[1] ||
+        html.match(/\/tree\/([^/"'<>\s]+)"/)?.[1] ||
+        'main';
       const descMatch = html.match(/<meta\s+name="description"\s+content="([^"]+)"/i);
+      const rootItems = route?.tree?.items ? normalizeDirItems(route.tree.items) : null;
       return {
         owner,
         repo,
         fullName: `${owner}/${repo}`,
         htmlUrl: `https://github.com/${owner}/${repo}`,
-        branch: branchMatch ? decodeHtmlEntities(branchMatch[1]) : 'main',
-        stars: 0,
+        branch: decodeHtmlEntities(branchMatch),
+        stars: Number(sidebarAbout?.stargazerCount || 0),
         language: '',
-        description: descMatch ? decodeHtmlEntities(descMatch[1]).replace(/\s*-\s*GitHub.*$/i, '').trim() : '',
+        description:
+          sidebarAbout?.description ||
+          (descMatch ? decodeHtmlEntities(descMatch[1]).replace(/\s*-\s*GitHub.*$/i, '').trim() : ''),
         sizeKb: 0,
         private: false,
+        rootItems,
       };
     } catch {
       return {
@@ -443,24 +488,78 @@ async function fetchRepoMetadata(owner, repo, token = '') {
         description: '',
         sizeKb: 0,
         private: false,
+        rootItems: null,
       };
     }
   }
 }
 
-/** Extract codeViewTreeRoute items from a GitHub /tree/... HTML page without consuming API quota. */
-function parseCodeViewTreeFromHtml(html) {
-  const re = /<script[^>]*type="application\/json"[^>]*>([\s\S]*?)<\/script>/gi;
-  let m;
-  while ((m = re.exec(html)) !== null) {
-    if (!m[1] || !m[1].includes('codeViewTreeRoute')) continue;
-    try {
-      const j = JSON.parse(m[1]);
-      const route = j?.payload?.codeViewTreeRoute;
-      if (route) return route;
-    } catch {}
+export async function fetchDirectoryItems(owner, repo, branch, subpath = '', token = '') {
+  const cleanSub = String(subpath || '').replace(/^\/+|\/+$/g, '');
+  const encSub = cleanSub ? cleanSub.split('/').map(s => encodeURIComponent(s)).join('/') : '';
+  const apiPath = encSub
+    ? `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encSub}?ref=${encodeURIComponent(branch)}`
+    : `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents?ref=${encodeURIComponent(branch)}`;
+  try {
+    const res = await fetchGitHubJson(apiPath, token);
+    if (Array.isArray(res)) {
+      return normalizeDirItems(res);
+    }
+  } catch {}
+
+  const htmlUrl = encSub
+    ? `https://github.com/${owner}/${repo}/tree/${encodeURIComponent(branch)}/${encSub}`
+    : `https://github.com/${owner}/${repo}/tree/${encodeURIComponent(branch)}`;
+  const html = await fetchGitHubText(htmlUrl);
+  const route = parseCodeViewTreeFromHtml(html);
+  return normalizeDirItems(route?.tree?.items || []);
+}
+
+async function fetchRepoReleasesList(owner, repo, token = '') {
+  try {
+    const list = await fetchGitHubJson(
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases?per_page=15`,
+      token
+    );
+    if (Array.isArray(list)) {
+      return list
+        .filter(r => !r.draft && r.tag_name)
+        .map(r => ({
+          tag: r.tag_name,
+          name: r.name || r.tag_name,
+          prerelease: Boolean(r.prerelease),
+          assetCount: Array.isArray(r.assets) ? r.assets.length : 0,
+        }));
+    }
+  } catch {}
+
+  try {
+    const html = await fetchGitHubText(`https://github.com/${owner}/${repo}/releases`);
+    const re = new RegExp(`href="/${owner}/${repo}/releases/tag/([^"]+)"`, 'gi');
+    const seen = new Set();
+    const out = [];
+    let m;
+    while ((m = re.exec(html)) !== null && out.length < 15) {
+      const tag = safeDecodeSeg(decodeHtmlEntities(m[1]));
+      if (!tag || seen.has(tag)) continue;
+      seen.add(tag);
+      out.push({ tag, name: tag, prerelease: /beta|rc|alpha/i.test(tag), assetCount: 0 });
+    }
+    return out;
+  } catch {
+    return [];
   }
-  return null;
+}
+
+function parseHumanSizeToBytes(str) {
+  const m = String(str || '').trim().match(/^([0-9]+(?:\.[0-9]+)?)\s*(bytes?|b|kb|mb|gb)$/i);
+  if (!m) return 0;
+  const val = parseFloat(m[1]);
+  const unit = m[2].toLowerCase();
+  if (unit === 'gb') return Math.round(val * 1024 * 1024 * 1024);
+  if (unit === 'mb') return Math.round(val * 1024 * 1024);
+  if (unit === 'kb') return Math.round(val * 1024);
+  return Math.round(val);
 }
 
 /** Resolve ref (which might contain slashes, e.g. feat/v2) + subpath inside a repo. */
@@ -539,7 +638,7 @@ async function fetchRawRepoFile(owner, repo, refAndPath, token = '', shouldCance
   return buf;
 }
 
-async function resolveReleaseData(owner, repo, tag, token = '') {
+export async function resolveReleaseData(owner, repo, tag, token = '') {
   const apiPath =
     tag && tag !== 'latest'
       ? `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/tags/${encodeURIComponent(tag)}`
@@ -564,7 +663,7 @@ async function resolveReleaseData(owner, repo, tag, token = '') {
     if (err?.status === 404) {
       throw new Error(`No published release found for ${owner}/${repo}`);
     }
-    // Rate-limit fallback: resolve tag from /releases/latest redirect then scrape expanded_assets HTML
+    // Rate-limit fallback: resolve tag from /releases/latest redirect then scrape expanded_assets HTML with sizes
     let resolvedTag = tag;
     if (!resolvedTag || resolvedTag === 'latest') {
       const r = await fetchWithTimeout(
@@ -581,14 +680,24 @@ async function resolveReleaseData(owner, repo, tag, token = '') {
     );
     const assets = [];
     const seen = new Set();
-    const re = new RegExp(`href="(/${owner}/${repo}/releases/download/[^"]+)"`, 'gi');
-    let match;
-    while ((match = re.exec(assetsHtml)) !== null) {
-      const href = `https://github.com${decodeHtmlEntities(match[1])}`;
+    const rowRe = /<li[^>]*class="Box-row[\s\S]*?<\/li>/gi;
+    const hrefRe = new RegExp(`href="(/${owner}/${repo}/releases/download/[^"]+)"`, 'i');
+    let rowMatch;
+    while ((rowMatch = rowRe.exec(assetsHtml)) !== null) {
+      const blk = rowMatch[0];
+      const hm = blk.match(hrefRe);
+      if (!hm) continue;
+      const href = `https://github.com${decodeHtmlEntities(hm[1])}`;
       if (seen.has(href)) continue;
       seen.add(href);
+      const sm = blk.match(/>\s*([0-9]+(?:\.[0-9]+)?\s*(?:Bytes?|B|KB|MB|GB))\s*<\/span>/i);
       const fname = sanitizeFilename(safeDecodeSeg(href.split('/').pop()), 'asset.bin');
-      assets.push({ name: fname, size: 0, url: href, contentType: mimeFromFilename(fname) });
+      assets.push({
+        name: fname,
+        size: sm ? parseHumanSizeToBytes(sm[1]) : 0,
+        url: href,
+        contentType: mimeFromFilename(fname),
+      });
     }
     return {
       tag: resolvedTag,
@@ -645,6 +754,135 @@ async function resolveGistData(gistId, token = '') {
 function makeDirectLinkKeyboard(downloadUrl, label = '⬇️ Direct Download') {
   if (!downloadUrl) return undefined;
   return { inline_keyboard: [[{ text: label, url: downloadUrl }]] };
+}
+
+export function buildRepoHomeView(repoRef, repoRefId) {
+  const rels = repoRef.releases || [];
+  const latestRel = rels[0] || null;
+  const relLine = latestRel
+    ? `🏷 Latest Release: <code>${escapeHtml(latestRel.tag)}</code> (${rels.length}${rels.length >= 15 ? '+' : ''} releases)`
+    : '';
+  const caption = `${buildRepoCaption(repoRef, relLine)}\n\n<b>Choose what to download:</b>`;
+
+  const rows = [];
+  const row1 = [{ text: `📦 Source Code (${repoRef.branch}.zip)`, callback_data: `gh|s|${repoRefId}` }];
+  if (rels.length) {
+    row1.push({ text: `🏷 Releases (${rels.length}${rels.length >= 15 ? '+' : ''})`, callback_data: `gh|rl|${repoRefId}|0` });
+  }
+  rows.push(row1);
+
+  const row2 = [{ text: '📂 Browse Files', callback_data: `gh|ls|${repoRefId}|0` }];
+  if (repoRef.readmePath) {
+    const rName = repoRef.readmePath.split('/').pop() || 'README.md';
+    row2.push({ text: `📄 ${rName}`, callback_data: `gh|rf|${repoRefId}` });
+  }
+  rows.push(row2);
+
+  if (latestRel) {
+    rows.push([{ text: `⚡ Latest Release (${latestRel.tag})`, callback_data: `gh|rv|${repoRefId}|0` }]);
+  }
+
+  return { caption, inlineKeyboard: rows };
+}
+
+export function buildReleasesListView(repoRef, repoRefId, page = 0) {
+  const rels = repoRef.releases || [];
+  const perPage = 6;
+  const totalPages = Math.max(1, Math.ceil(rels.length / perPage));
+  const curPage = Math.max(0, Math.min(page, totalPages - 1));
+  const slice = rels.slice(curPage * perPage, (curPage + 1) * perPage);
+
+  const rows = slice.map((r, idx) => {
+    const absIdx = curPage * perPage + idx;
+    const badge = absIdx === 0 ? ' (Latest)' : r.prerelease ? ' (Pre)' : '';
+    return [{ text: `🏷 ${r.tag}${badge}`, callback_data: `gh|rv|${repoRefId}|${absIdx}` }];
+  });
+
+  const nav = [];
+  if (curPage > 0) nav.push({ text: '◀️ Prev', callback_data: `gh|rl|${repoRefId}|${curPage - 1}` });
+  nav.push({ text: '⬅️ Repo Menu', callback_data: `gh|home|${repoRefId}` });
+  if (curPage + 1 < totalPages) nav.push({ text: 'Next ▶️', callback_data: `gh|rl|${repoRefId}|${curPage + 1}` });
+  rows.push(nav);
+
+  return {
+    caption:
+      `🏷 <b><a href="${repoRef.htmlUrl}/releases">${escapeHtml(repoRef.fullName)} — Releases</a></b>\n` +
+      `Page ${curPage + 1}/${totalPages} • Select a release to view & download its files:`,
+    inlineKeyboard: rows,
+  };
+}
+
+export function buildReleaseAssetsView(relRef, relRefId, page = 0) {
+  const assets = relRef.assets || [];
+  const perPage = 7;
+  const totalPages = Math.max(1, Math.ceil(assets.length / perPage));
+  const curPage = Math.max(0, Math.min(page, totalPages - 1));
+  const slice = assets.slice(curPage * perPage, (curPage + 1) * perPage);
+
+  const rows = slice.map((a, idx) => {
+    const absIdx = curPage * perPage + idx;
+    const sz = a.size ? ` (${formatBytes(a.size)})` : '';
+    const icon = a.size > TG_MAX_UPLOAD_BYTES ? '🔗' : '📎';
+    return [{ text: `${icon} ${a.name.slice(0, 34)}${sz}`, callback_data: `gh|a|${relRefId}|${absIdx}` }];
+  });
+  rows.push([{ text: `📦 Source Code (${relRef.tag}.zip)`, callback_data: `gh|s|${relRefId}` }]);
+
+  const nav = [];
+  if (curPage > 0) nav.push({ text: '◀️ Prev', callback_data: `gh|rp|${relRefId}|${curPage - 1}` });
+  if (relRef.parentRefId) nav.push({ text: '⬅️ Releases', callback_data: `gh|rl|${relRef.parentRefId}|0` });
+  if (curPage + 1 < totalPages) nav.push({ text: 'Next ▶️', callback_data: `gh|rp|${relRefId}|${curPage + 1}` });
+  if (nav.length) rows.push(nav);
+
+  const notes = relRef.body ? `\n\n${escapeHtml(relRef.body.slice(0, 400))}` : '';
+  const pageBadge = totalPages > 1 ? ` (Page ${curPage + 1}/${totalPages})` : '';
+  return {
+    caption:
+      `🏷 <b><a href="${relRef.htmlUrl}">${escapeHtml(relRef.owner)}/${escapeHtml(relRef.repo)} — ${escapeHtml(relRef.name)}</a></b>${pageBadge}${notes}\n\n` +
+      `<b>Select asset or source to download:</b>`,
+    inlineKeyboard: rows,
+  };
+}
+
+export function buildDirBrowserView(dirRef, dirRefId, page = 0) {
+  const items = dirRef.items || [];
+  const perPage = 8;
+  const totalPages = Math.max(1, Math.ceil(items.length / perPage));
+  const curPage = Math.max(0, Math.min(page, totalPages - 1));
+  const slice = items.slice(curPage * perPage, (curPage + 1) * perPage);
+
+  const rows = [];
+  if (dirRef.subpath) {
+    const folderName = dirRef.subpath.split('/').filter(Boolean).pop() || dirRef.repo;
+    rows.push([{ text: `📦 Download ${folderName}.zip`, callback_data: `gh|dz|${dirRefId}` }]);
+  }
+
+  for (let i = 0; i < slice.length; i++) {
+    const it = slice[i];
+    const absIdx = curPage * perPage + i;
+    const icon = it.isDir ? '📁' : '📄';
+    const cb = it.isDir ? `gh|d|${dirRefId}|${absIdx}` : `gh|f|${dirRefId}|${absIdx}`;
+    const sz = !it.isDir && it.size ? ` (${formatBytes(it.size)})` : '';
+    rows.push([{ text: `${icon} ${it.name.slice(0, 34)}${it.isDir ? '/' : sz}`, callback_data: cb }]);
+  }
+
+  const nav = [];
+  if (curPage > 0) nav.push({ text: '◀️ Prev', callback_data: `gh|ls|${dirRefId}|${curPage - 1}` });
+  if (dirRef.parentDirRefId) {
+    nav.push({ text: '⬆️ Up', callback_data: `gh|ls|${dirRef.parentDirRefId}|0` });
+  }
+  nav.push({ text: '🏠 Repo Menu', callback_data: `gh|home|${dirRef.repoRefId}` });
+  if (curPage + 1 < totalPages) nav.push({ text: 'Next ▶️', callback_data: `gh|ls|${dirRefId}|${curPage + 1}` });
+  rows.push(nav);
+
+  const pathLabel = dirRef.subpath ? `/${escapeHtml(dirRef.subpath)}` : '/';
+  const pageBadge = totalPages > 1 ? ` • Page ${curPage + 1}/${totalPages}` : '';
+  return {
+    caption:
+      `📂 <b><a href="${dirRef.htmlUrl}">${escapeHtml(dirRef.owner)}/${escapeHtml(dirRef.repo)}</a></b>\n` +
+      `Path: <code>${pathLabel}</code> • 🌿 <code>${escapeHtml(dirRef.branch)}</code>${pageBadge}\n\n` +
+      `<i>Tap any folder to open or any file to download it:</i>`,
+    inlineKeyboard: rows,
+  };
 }
 
 async function sendArchiveWithFallback({
@@ -706,7 +944,7 @@ async function sendArchiveWithFallback({
 
 /**
  * Stage 1 ('resolve'): Classify GitHub URL, fetch lightweight metadata, and either
- * present an inline picker (releases / commits) or return a ready payload for Stage 2 ('deliver').
+ * present an interactive menu (repos / releases / commits) or return a ready payload for direct download.
  */
 export async function resolveGitHubTaskPayload(rawUrl) {
   const parsed = parseGitHubUrl(rawUrl);
@@ -793,25 +1031,20 @@ export async function resolveGitHubTaskPayload(rawUrl) {
     }
 
     const refData = {
+      type: 'release',
       owner: parsed.owner,
       repo: parsed.repo,
       tag: rel.tag,
+      name: rel.name,
       htmlUrl: rel.htmlUrl,
       zipUrl: rel.zipUrl,
-      assets: rel.assets.slice(0, 8),
+      body: rel.body,
+      assets: rel.assets.slice(0, 40),
     };
     const refId = await storeMediaRef(refData, 'gh');
-    const rows = refData.assets.map((a, idx) => {
-      const sz = a.size ? ` (${formatBytes(a.size)})` : '';
-      return [{ text: `📎 ${a.name.slice(0, 36)}${sz}`, callback_data: `gh|a|${refId}|${idx}` }];
-    });
-    rows.push([{ text: `📦 Source Code (${rel.tag}.zip)`, callback_data: `gh|s|${refId}` }]);
-
-    const notes = rel.body ? `\n\n${escapeHtml(rel.body.slice(0, 500))}` : '';
     return {
       mode: 'menu',
-      caption: `🏷 <b><a href="${rel.htmlUrl}">${escapeHtml(parsed.owner)}/${escapeHtml(parsed.repo)} — ${escapeHtml(rel.name)}</a></b>${notes}\n\n<b>Select file to download:</b>`,
-      inlineKeyboard: rows,
+      ...buildReleaseAssetsView(refData, refId, 0),
     };
   }
 
@@ -838,58 +1071,65 @@ export async function resolveGitHubTaskPayload(rawUrl) {
     };
   }
 
+  let repoBranchOverride = null;
   if (parsed.kind === 'tree') {
     const { ref, subpath } = await resolveTreeRefAndSubpath(parsed.owner, parsed.repo, parsed.refAndPath, token);
-    if (!subpath) {
-      const repoInfo = await fetchRepoMetadata(parsed.owner, parsed.repo, token).catch(() => ({
-        owner: parsed.owner,
-        repo: parsed.repo,
-        branch: ref,
-      }));
-      repoInfo.branch = ref;
-      const safeRef = ref.replace(/\//g, '-');
+    if (subpath) {
+      const folderName = sanitizeFilename(subpath.split('/').filter(Boolean).pop() || parsed.repo, parsed.repo);
       return {
         mode: 'deliver',
-        deliverKind: 'archive',
-        archiveUrls: [
-          `https://codeload.github.com/${parsed.owner}/${parsed.repo}/zip/refs/heads/${encodeURIComponent(ref)}`,
-          `https://codeload.github.com/${parsed.owner}/${parsed.repo}/zip/refs/tags/${encodeURIComponent(ref)}`,
-          `https://codeload.github.com/${parsed.owner}/${parsed.repo}/zip/${encodeURIComponent(ref)}`,
-        ],
-        fallbackApiUrl: `${GH_API_BASE}/repos/${parsed.owner}/${parsed.repo}/zipball/${encodeURIComponent(ref)}`,
-        filename: `${parsed.repo}-${safeRef}.zip`,
-        caption: buildRepoCaption(repoInfo),
+        deliverKind: 'subfolder',
+        owner: parsed.owner,
+        repo: parsed.repo,
+        ref,
+        subpath: subpath.replace(/\/+$/, ''),
+        filename: `${folderName}.zip`,
+        fallbackZipUrl: `https://codeload.github.com/${parsed.owner}/${parsed.repo}/zip/${encodeURIComponent(ref)}`,
+        caption: `📁 <b><a href="${rawUrl}">${escapeHtml(parsed.owner)}/${escapeHtml(parsed.repo)}/${escapeHtml(subpath)}</a></b>\n🌿 <code>${escapeHtml(ref)}</code>`,
       };
     }
-
-    const folderName = sanitizeFilename(subpath.split('/').filter(Boolean).pop() || parsed.repo, parsed.repo);
-    return {
-      mode: 'deliver',
-      deliverKind: 'subfolder',
-      owner: parsed.owner,
-      repo: parsed.repo,
-      ref,
-      subpath: subpath.replace(/\/+$/, ''),
-      filename: `${folderName}.zip`,
-      fallbackZipUrl: `https://codeload.github.com/${parsed.owner}/${parsed.repo}/zip/${encodeURIComponent(ref)}`,
-      caption: `📁 <b><a href="${rawUrl}">${escapeHtml(parsed.owner)}/${escapeHtml(parsed.repo)}/${escapeHtml(subpath)}</a></b>\n🌿 <code>${escapeHtml(ref)}</code>`,
-    };
+    repoBranchOverride = ref;
   }
 
-  // parsed.kind === 'repo'
-  const repoInfo = await fetchRepoMetadata(parsed.owner, parsed.repo, token);
-  const branch = repoInfo.branch || 'main';
-  const urls = [`https://codeload.github.com/${parsed.owner}/${parsed.repo}/zip/refs/heads/${encodeURIComponent(branch)}`];
-  if (branch === 'main') {
-    urls.push(`https://codeload.github.com/${parsed.owner}/${parsed.repo}/zip/refs/heads/master`);
-  }
-  return {
-    mode: 'deliver',
-    deliverKind: 'archive',
-    archiveUrls: urls,
+  // parsed.kind === 'repo' (or branch root '/tree/<branch>'): scan repo + releases + root files and show menu!
+  const [repoInfo, releases] = await Promise.all([
+    fetchRepoMetadata(parsed.owner, parsed.repo, token),
+    fetchRepoReleasesList(parsed.owner, parsed.repo, token),
+  ]);
+  const branch = repoBranchOverride || repoInfo.branch || 'main';
+  const rootItems =
+    (!repoBranchOverride && repoInfo.rootItems) ||
+    (await fetchDirectoryItems(parsed.owner, parsed.repo, branch, '', token).catch(() => []));
+  const readmeItem = rootItems.find(it => !it.isDir && /^readme(?:\.[a-z0-9]+)?$/i.test(it.name)) || null;
+
+  const zipUrl = `https://codeload.github.com/${parsed.owner}/${parsed.repo}/zip/refs/heads/${encodeURIComponent(branch)}`;
+  const repoRef = {
+    type: 'repo',
+    owner: parsed.owner,
+    repo: parsed.repo,
+    fullName: repoInfo.fullName || `${parsed.owner}/${parsed.repo}`,
+    htmlUrl: repoInfo.htmlUrl || `https://github.com/${parsed.owner}/${parsed.repo}`,
+    branch,
+    stars: repoInfo.stars || 0,
+    language: repoInfo.language || '',
+    description: repoInfo.description || '',
+    readmePath: readmeItem?.path || null,
+    zipUrl,
+    archiveUrls: [
+      zipUrl,
+      ...(branch === 'main' ? [`https://codeload.github.com/${parsed.owner}/${parsed.repo}/zip/refs/heads/master`] : []),
+    ],
     fallbackApiUrl: `${GH_API_BASE}/repos/${parsed.owner}/${parsed.repo}/zipball/${encodeURIComponent(branch)}`,
-    filename: `${parsed.repo}-${branch.replace(/\//g, '-')}.zip`,
-    caption: buildRepoCaption(repoInfo),
+    releases,
+    items: rootItems,
+    subpath: '',
+  };
+  const repoRefId = await storeMediaRef(repoRef, 'gh');
+  repoRef.repoRefId = repoRefId;
+
+  return {
+    mode: 'menu',
+    ...buildRepoHomeView(repoRef, repoRefId),
   };
 }
 
