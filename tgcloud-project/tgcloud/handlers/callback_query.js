@@ -9,6 +9,7 @@ import {
   runWithSingleflight,
   getCachedEntry,
   resolveMediaRef,
+  storeMediaRef,
   claimUpdateLock,
   releaseUpdateLock,
   safeDeleteMessage,
@@ -19,6 +20,14 @@ import {
   escapeHtml,
   shouldSendStatusMessage,
   tgCall,
+  TG_MAX_UPLOAD_BYTES,
+  buildDirBrowserView,
+  buildReleaseAssetsView,
+  buildReleasesListView,
+  buildRepoHomeView,
+  fetchDirectoryItems,
+  getSavedGitHubToken,
+  resolveReleaseData,
 } from '../lib/media.js';
 
 export default async function (query, ctx) {
@@ -95,7 +104,7 @@ export default async function (query, ctx) {
 
   try {
     if (isGitHubPick) {
-      const [, kind, refId, idxStr] = data.split('|');
+      const [, kind, refId, extraStr] = data.split('|');
       const ref = await resolveMediaRef(refId);
       if (!ref) {
         await tgCall('sendMessage', {
@@ -106,11 +115,91 @@ export default async function (query, ctx) {
         return;
       }
 
+      const editMenu = async view => {
+        if (!messageId) return;
+        await safeEditMessageText({
+          chat_id: chatId,
+          message_id: messageId,
+          text: view.caption,
+          parse_mode: 'HTML',
+          disable_web_page_preview: true,
+          reply_markup: { inline_keyboard: view.inlineKeyboard },
+        });
+      };
+
+      // In-place menu navigation callbacks
+      if (kind === 'home') {
+        return await editMenu(buildRepoHomeView(ref, refId));
+      }
+      if (kind === 'rl') {
+        return await editMenu(buildReleasesListView(ref, refId, Number(extraStr) || 0));
+      }
+      if (kind === 'rp') {
+        return await editMenu(buildReleaseAssetsView(ref, refId, Number(extraStr) || 0));
+      }
+      if (kind === 'rv') {
+        const relEntry = ref.releases?.[Number(extraStr) || 0];
+        if (!relEntry?.tag) return;
+        const token = await getSavedGitHubToken();
+        const rel = await resolveReleaseData(ref.owner, ref.repo, relEntry.tag, token);
+        const relData = {
+          type: 'release',
+          owner: ref.owner,
+          repo: ref.repo,
+          tag: rel.tag,
+          name: rel.name,
+          htmlUrl: rel.htmlUrl,
+          zipUrl: rel.zipUrl,
+          body: rel.body,
+          assets: rel.assets.slice(0, 40),
+          parentRefId: refId,
+        };
+        const relRefId = await storeMediaRef(relData, 'gh');
+        return await editMenu(buildReleaseAssetsView(relData, relRefId, 0));
+      }
+      if (kind === 'ls') {
+        const dirData = { ...ref, repoRefId: ref.repoRefId || refId };
+        return await editMenu(buildDirBrowserView(dirData, refId, Number(extraStr) || 0));
+      }
+      if (kind === 'd') {
+        const item = ref.items?.[Number(extraStr) || 0];
+        if (!item?.isDir) return;
+        const token = await getSavedGitHubToken();
+        const childItems = await fetchDirectoryItems(ref.owner, ref.repo, ref.branch, item.path, token);
+        const childData = {
+          type: 'dir',
+          owner: ref.owner,
+          repo: ref.repo,
+          fullName: ref.fullName || `${ref.owner}/${ref.repo}`,
+          htmlUrl: ref.htmlUrl || `https://github.com/${ref.owner}/${ref.repo}`,
+          branch: ref.branch,
+          subpath: item.path,
+          items: childItems,
+          parentDirRefId: refId,
+          repoRefId: ref.repoRefId || refId,
+        };
+        const childRefId = await storeMediaRef(childData, 'gh');
+        return await editMenu(buildDirBrowserView(childData, childRefId, 0));
+      }
+
+      // Download callbacks: assets ('a'), patch ('p'), repo/release ZIP ('s'), single file ('f'), README ('rf'), folder ZIP ('dz')
       let payload;
       let targetUrl;
       if (kind === 'a') {
-        const asset = ref.assets?.[Number(idxStr) || 0];
+        const asset = ref.assets?.[Number(extraStr) || 0];
         if (!asset?.url) return;
+        if (asset.size > TG_MAX_UPLOAD_BYTES) {
+          const mb = (asset.size / (1024 * 1024)).toFixed(1);
+          await tgCall('sendMessage', {
+            chat_id: chatId,
+            text: `⚠️ <b><code>${escapeHtml(asset.name)}</code> (${mb} MB) exceeds Telegram's 50 MB bot upload limit.</b>\n\nUse the direct download link below:`,
+            parse_mode: 'HTML',
+            disable_web_page_preview: true,
+            reply_markup: { inline_keyboard: [[{ text: `⬇️ Direct Download (${mb} MB)`, url: asset.url }]] },
+            ...(replyToMsgId ? { reply_to_message_id: replyToMsgId, allow_sending_without_reply: true } : {}),
+          });
+          return;
+        }
         targetUrl = asset.url;
         payload = {
           deliverKind: 'file',
@@ -129,13 +218,48 @@ export default async function (query, ctx) {
           mimeType: 'text/plain',
           caption: `📄 <b><a href="${ref.htmlUrl}">${escapeHtml(ref.owner)}/${escapeHtml(ref.repo)} @ ${shortSha}</a></b>`,
         };
+      } else if (kind === 'f' || kind === 'rf') {
+        const filePath = kind === 'rf' ? ref.readmePath : ref.items?.[Number(extraStr) || 0]?.path;
+        if (!filePath) return;
+        const encBranch = encodeURIComponent(ref.branch || 'main');
+        const encFilePath = filePath.split('/').map(s => encodeURIComponent(s)).join('/');
+        const filename = filePath.split('/').pop() || 'file';
+        targetUrl = `https://raw.githubusercontent.com/${ref.owner}/${ref.repo}/${encBranch}/${encFilePath}`;
+        const blobUrl = `https://github.com/${ref.owner}/${ref.repo}/blob/${encBranch}/${encFilePath}`;
+        payload = {
+          deliverKind: 'blob',
+          owner: ref.owner,
+          repo: ref.repo,
+          refAndPath: `${encBranch}/${encFilePath}`,
+          filename,
+          mimeType: 'application/octet-stream',
+          caption: `📄 <b><a href="${blobUrl}">${escapeHtml(filePath)}</a></b>\n📦 <a href="https://github.com/${ref.owner}/${ref.repo}">${escapeHtml(ref.owner)}/${escapeHtml(ref.repo)}</a>`,
+        };
+      } else if (kind === 'dz') {
+        if (!ref.subpath) return;
+        const branch = ref.branch || 'main';
+        const encBranch = encodeURIComponent(branch);
+        const encSub = ref.subpath.split('/').map(s => encodeURIComponent(s)).join('/');
+        const folderName = ref.subpath.split('/').filter(Boolean).pop() || ref.repo;
+        targetUrl = `https://github.com/${ref.owner}/${ref.repo}/tree/${encBranch}/${encSub}`;
+        payload = {
+          deliverKind: 'subfolder',
+          owner: ref.owner,
+          repo: ref.repo,
+          ref: branch,
+          subpath: ref.subpath,
+          filename: `${folderName}.zip`,
+          fallbackZipUrl: `https://codeload.github.com/${ref.owner}/${ref.repo}/zip/refs/heads/${encBranch}`,
+          caption: `📁 <b><a href="${targetUrl}">${escapeHtml(ref.owner)}/${escapeHtml(ref.repo)}/${escapeHtml(ref.subpath)}</a></b>\n🌿 <code>${escapeHtml(branch)}</code>`,
+        };
       } else {
         targetUrl = ref.zipUrl;
-        const refLabel = ref.tag || String(ref.sha || '').slice(0, 7) || 'source';
+        const refLabel = ref.tag || ref.branch || String(ref.sha || '').slice(0, 7) || 'source';
         payload = {
           deliverKind: 'archive',
-          archiveUrls: [ref.zipUrl],
-          filename: `${ref.repo}-${refLabel}.zip`,
+          archiveUrls: ref.archiveUrls?.length ? ref.archiveUrls : [ref.zipUrl],
+          fallbackApiUrl: ref.fallbackApiUrl || '',
+          filename: `${ref.repo}-${refLabel.replace(/\//g, '-')}.zip`,
           caption: `📦 <b><a href="${ref.htmlUrl}">${escapeHtml(ref.owner)}/${escapeHtml(ref.repo)} (${escapeHtml(refLabel)})</a></b>`,
         };
       }
